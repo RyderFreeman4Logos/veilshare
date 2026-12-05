@@ -260,8 +260,25 @@ impl Github {
         Ok(())
     }
 
-    pub async fn verify_expected_files(&self, head: &str, expected: &ExpectedFiles) -> Result<()> {
+    pub async fn verify_viewer(&self, config: &Config) -> Result<()> {
+        #[cfg(test)]
+        if self.base.scheme() == "http" {
+            return check_viewer(&self.client, self.base.join("viewer/")?, b"fixture viewer").await;
+        }
+        let url = crate::config::base_url(&config.pages_url, false)?;
+        check_viewer(&self.client, url, crate::assets::index()?).await
+    }
+
+    pub async fn verify_expected_files(
+        &self,
+        head: &str,
+        expected: &ExpectedFiles,
+        installed_writes: Option<&Files>,
+    ) -> Result<()> {
         for (path, expected) in expected {
+            if installed_writes.is_some_and(|writes| writes.contains_key(path)) {
+                continue;
+            }
             let old = self
                 .file(head, path, veilshare_core::wire::MAX_BLOB_BYTES)
                 .await?;
@@ -532,6 +549,69 @@ impl Github {
         }
         Ok(())
     }
+}
+
+async fn check_viewer(client: &Client, url: Url, expected: &[u8]) -> Result<()> {
+    let response = client
+        .get(url)
+        .header("Cache-Control", "no-cache")
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|_| anyhow!("Pages viewer could not be reached"))?;
+    // The HTTP client disallows redirects. Do not disclose a fragment to an
+    // unverified page, including a Pages redirect to a repository custom domain.
+    ensure!(
+        response.status() == StatusCode::OK,
+        "Pages viewer is unavailable or redirected"
+    );
+    let bytes = limited_body(response, expected.len()).await?;
+    ensure!(
+        bytes == expected,
+        "Pages viewer does not match the publisher build"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn viewer_requires_exact_nonredirected_html() -> Result<()> {
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
+    let server = MockServer::start().await;
+    let client = archive_client()?;
+    let base = Url::parse(&server.uri())?;
+    Mock::given(method("GET"))
+        .and(path("/clone"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"viewer"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/redirect"))
+        .respond_with(ResponseTemplate::new(302).insert_header("Location", "/clone"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/other"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"other!"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert!(
+        check_viewer(&client, base.join("redirect")?, b"viewer")
+            .await
+            .is_err()
+    );
+    assert!(
+        check_viewer(&client, base.join("other")?, b"viewer")
+            .await
+            .is_err()
+    );
+    check_viewer(&client, base.join("clone")?, b"viewer").await
 }
 
 fn person() -> Value {

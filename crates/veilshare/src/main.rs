@@ -3,6 +3,8 @@ mod config;
 mod daemon;
 mod db;
 mod github;
+mod local_viewer;
+mod sync;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
@@ -45,6 +47,13 @@ enum Command {
     },
     UpgradeWeb,
     InstallService,
+    Sync(sync::SyncArgs),
+    LocalViewer {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+    },
 }
 
 #[derive(Args)]
@@ -222,6 +231,7 @@ async fn init(paths: &Paths, args: Init) -> Result<()> {
     let head = publisher.inspect_remote().await?;
     println!("Vault initialized; GitHub ref verified at {head}. Pages availability is separate.");
     if args.show_capability {
+        publisher.remote.verify_viewer(&publisher.config).await?;
         let mut url = config::base_url(&publisher.config.pages_url, false)?;
         url.set_fragment(Some(&format!("key={}", publisher.identity.trim())));
         println!("{url}");
@@ -253,25 +263,29 @@ async fn upgrade(publisher: &mut Publisher) -> Result<()> {
     );
     let mut expected = ExpectedFiles::new();
     // shortcut: keep old hashed assets until an explicit garbage collector owns them.
+    let mut unchanged = Vec::new();
     for (path, data) in &assets {
         let previous = publisher
             .remote
             .file(&head, path, veilshare_core::wire::MAX_BLOB_BYTES)
             .await?;
         if let Some(previous) = previous {
+            expected.insert(path.clone(), Some(digest(&previous)));
             if path == ".nojekyll" || Some(&previous) == data.as_ref() {
+                unchanged.push(path.clone());
                 continue;
             }
             ensure!(
                 !path.starts_with("assets/"),
                 "a hashed viewer asset would replace unrelated content"
             );
-            expected.insert(path.clone(), Some(digest(&previous)));
         } else {
             expected.insert(path.clone(), None);
         }
     }
-    assets.retain(|path, _| expected.contains_key(path));
+    for path in unchanged {
+        assets.remove(&path);
+    }
     if !assets.is_empty() {
         publisher.stage_assets(assets, state, expected).await?;
     }
@@ -333,8 +347,13 @@ fn install_service() -> Result<()> {
 }
 
 async fn run(arguments: Cli) -> Result<()> {
+    let command = match arguments.command {
+        Command::Sync(args) => return sync::run(args).await,
+        Command::LocalViewer { out, port } => return local_viewer::run(out, port).await,
+        command => command,
+    };
     let paths = Paths::discover()?;
-    match arguments.command {
+    match command {
         Command::Init(args) => return init(&paths, args).await,
         Command::InstallService => return install_service(),
         _ => (),
@@ -342,7 +361,7 @@ async fn run(arguments: Cli) -> Result<()> {
     let config = paths.load()?;
     let _lock = exclusive_lock(&paths.state)?;
     let db = Db::open(&paths.state.join("state.db"), false)?;
-    if matches!(arguments.command, Command::Inspect) {
+    if matches!(command, Command::Inspect) {
         let state = db.state()?.context("missing vault state")?;
         let count = db.nonce_count()?;
         println!(
@@ -358,7 +377,7 @@ async fn run(arguments: Cli) -> Result<()> {
         return Ok(());
     }
     let mut publisher = publisher(&paths, config, db)?;
-    match arguments.command {
+    match command {
         Command::Serve => daemon::serve(publisher, paths.secret("api-token")?).await?,
         Command::Unpublish { share_id } => println!(
             "Removed from current archive: {}",

@@ -256,6 +256,23 @@ pub fn exclusive_lock(directory: &Path) -> Result<File> {
     Ok(file)
 }
 
+pub fn shared_lock(directory: &Path) -> Result<File> {
+    check_dir(directory)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(directory.join(".veilshare.lock"))?;
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file()
+            && metadata.mode() & 0o077 == 0
+            && metadata.uid() == unsafe { libc::geteuid() },
+        "invalid archive lock"
+    );
+    fs2::FileExt::try_lock_shared(&file).context("archive sync is in progress")?;
+    Ok(file)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
