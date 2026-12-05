@@ -7,6 +7,7 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { extname, resolve } from 'node:path';
 import { gzipSync } from 'node:zlib';
+import type { SessionSnapshot } from '../src/contract';
 
 const prefix = '/nested/veilshare/';
 const parentId = 'a'.repeat(32);
@@ -34,7 +35,7 @@ const malicious = [
   '```',
 ].join('\n');
 
-function session(id: string, title: string, moment: string, fork: string | null, body: string) {
+function session(id: string, title: string, moment: string, fork: string | null, body: string): SessionSnapshot {
   return {
     schema_version: 1,
     share_id: id,
@@ -70,7 +71,7 @@ function seal(wirePath: string, data: Buffer, flag = 0): Buffer {
   return Buffer.concat([header, cipher.update(data), cipher.final(), cipher.getAuthTag()]);
 }
 
-function manifestEntry(snapshot: ReturnType<typeof session>, compressed: boolean) {
+function manifestEntry(snapshot: SessionSnapshot, compressed: boolean) {
   const wirePath = 'data/sessions/' + snapshot.share_id + '.enc';
   const plain = Buffer.from(JSON.stringify(snapshot));
   const sealed = seal(wirePath, compressed ? gzipSync(plain) : plain, compressed ? 1 : 0);
@@ -87,14 +88,14 @@ function manifestEntry(snapshot: ReturnType<typeof session>, compressed: boolean
     revision: snapshot.revision,
     created_at: earlier,
     updated_at: snapshot.exported_at,
-    turn_count: 2,
-    models: ['Example Model'],
+    turn_count: snapshot.messages.length,
+    models: [...new Set(snapshot.messages.flatMap((message) => message.model == null ? [] : [message.model]))].sort(),
     content_sha256: createHash('sha256').update(canonicalize(projection)!).digest('hex'),
     blob_path: wirePath,
     blob_size_bytes: sealed.length,
     forked_from: snapshot.forked_from,
-    has_reasoning: true,
-    has_tool_calls: true,
+    has_reasoning: snapshot.messages.some((message) => !!message.reasoning?.length),
+    has_tool_calls: snapshot.messages.some((message) => !!message.tool_calls?.length),
   } };
 }
 
@@ -341,14 +342,13 @@ test('renders legacy typed details and think as inert data while leaving fenced 
   ].join('\n');
   const { reasoning, tool_calls, ...rest } = child.messages[1];
   const archive = { ...child, messages: [child.messages[0], { ...rest, content: legacyAnswer }] };
-  const fixture = manifestEntry(archive as typeof child, false);
-  const entry = { ...fixture.entry, has_reasoning: false, has_tool_calls: false };
+  const { entry, sealed } = manifestEntry(archive, false);
   const index = { ...feed, sessions: [feed.sessions[0], entry] };
   await page.route(url(feedPath), (route) => route.fulfill({
     body: seal(feedPath, Buffer.from(JSON.stringify(index))),
   }));
   await page.route(url(entry.blob_path), (route) => route.fulfill({
-    body: fixture.sealed,
+    body: sealed,
   }));
   await page.goto(url('#s=' + childId + '&key=' + identity));
   await expect(page.locator('#messages .message-body').last()).toContainText('Legacy answer');
@@ -358,4 +358,24 @@ test('renders legacy typed details and think as inert data while leaving fenced 
   await page.getByText('Legacy tool', { exact: true }).click();
   await expect(page.getByText('<img src="https://invalid.example/legacy.png">', { exact: true })).toBeVisible();
   await expect(page.locator('#messages img, #messages script')).toHaveCount(0);
+});
+
+test('opens a native-valid snapshot with many compact tool-result values', async ({ page }) => {
+  const values = Array<number>(4096).fill(0);
+  const messages: SessionSnapshot['messages'] = Array.from({ length: 90 }, (_, index) => ({
+    id: 'm' + index,
+    parent_id: index === 0 ? null : 'm' + (index - 1),
+    role: 'assistant',
+    content: 'Synthetic message ' + index,
+    tool_calls: [{ name: 'Synthetic sample', result: values }],
+  }));
+  const archive = { ...child, messages, source_leaf_message_id: messages.at(-1)!.id };
+  const { entry, sealed } = manifestEntry(archive, true);
+  const index = { ...feed, sessions: [entry] };
+  await page.route(url(feedPath), (route) => route.fulfill({
+    body: seal(feedPath, Buffer.from(JSON.stringify(index))),
+  }));
+  await page.route(url(entry.blob_path), (route) => route.fulfill({ body: sealed }));
+  await page.goto(url('#s=' + childId + '&key=' + identity));
+  await expect(page.locator('#messages article')).toHaveCount(messages.length, { timeout: 1500 });
 });

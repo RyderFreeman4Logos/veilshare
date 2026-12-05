@@ -182,22 +182,18 @@ function fork(value: unknown, shareId: string): boolean {
   return value === null || (id(value) && value !== shareId);
 }
 
-export function validateBoundedJson(value: unknown): void {
-  const pending: [unknown, number][] = [[value, 0]];
-  let count = 0;
-  while (pending.length > 0) {
-    const [node, depth] = pending.pop()!;
-    if (++count > 360_000 || depth > 24) throw new ArchiveError('capacity');
-    if (typeof node === 'string' && !string(node)) throw new ArchiveError('capacity');
-    if (typeof node === 'number' && !Number.isFinite(node)) throw new ArchiveError('stale');
-    if (Array.isArray(node)) {
-      if (node.length > 32_768) throw new ArchiveError('capacity');
-      for (const item of node) pending.push([item, depth + 1]);
-    } else if (object(node)) {
-      const keys = Object.keys(node);
-      if (keys.length > 4096 || !keys.every((key) => string(key, 4096))) throw new ArchiveError('capacity');
-      for (const key of keys) pending.push([node[key], depth + 1]);
-    }
+export function validateBoundedJson(value: unknown, depth = 0): void {
+  // The byte cap bounds the total document before parsing.
+  if (depth > 24) throw new ArchiveError('capacity');
+  if (typeof value === 'string' && !string(value)) throw new ArchiveError('capacity');
+  if (typeof value === 'number' && !Number.isFinite(value)) throw new ArchiveError('stale');
+  if (Array.isArray(value)) {
+    if (value.length > 32_768) throw new ArchiveError('capacity');
+    for (const item of value) validateBoundedJson(item, depth + 1);
+  } else if (object(value)) {
+    const keys = Object.keys(value);
+    if (keys.length > 4096 || !keys.every((key) => string(key, 4096))) throw new ArchiveError('capacity');
+    for (const key of keys) validateBoundedJson(value[key], depth + 1);
   }
 }
 
