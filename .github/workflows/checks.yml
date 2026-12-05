@@ -1,0 +1,76 @@
+name: Checks
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            rust: 1.100.0
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            rust: 1.100.1
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install the Rust toolchain
+        run: |
+          rustup toolchain install "${{ matrix.rust }}" --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown
+          rustup override set "${{ matrix.rust }}"
+          cargo install wasm-pack --version 0.14.0 --locked
+      - name: Test native code and the Open WebUI Action
+        run: |
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+          python3 -m pip install pydantic==2.13.4
+          python3 -m unittest discover -s integrations/openwebui -p 'test_*.py'
+      - name: Build the embedded viewer
+        run: |
+          wasm-pack build crates/veilshare-wasm --target web --release --out-dir ../../web/src/wasm --out-name veilshare_wasm --locked
+          npm --prefix web ci
+          npm --prefix web run build
+      - uses: actions/setup-go@v6
+        if: matrix.arch == 'x86_64'
+        with:
+          go-version: stable
+          cache: false
+      - name: Run the browser against a hybrid age vault
+        if: matrix.arch == 'x86_64'
+        working-directory: web
+        run: |
+          go install filippo.io/age/cmd/age@v1.3.1 filippo.io/age/cmd/age-keygen@v1.3.1
+          npx playwright install --with-deps chromium
+          npm test
+      - name: Package a Linux candidate
+        run: |
+          cargo build --release --locked -p veilshare
+          mkdir -p package
+          cp target/release/veilshare README.md SECURITY.md LICENSE-MIT LICENSE-APACHE package/
+          mkdir -p package/integrations/openwebui
+          cp integrations/openwebui/veilshare_action.py package/integrations/openwebui/
+          tar -C package -czf "veilshare-linux-${{ matrix.arch }}.tar.gz" .
+          sha256sum "veilshare-linux-${{ matrix.arch }}.tar.gz" > "veilshare-linux-${{ matrix.arch }}.tar.gz.sha256"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: veilshare-linux-${{ matrix.arch }}
+          path: |
+            veilshare-linux-${{ matrix.arch }}.tar.gz
+            veilshare-linux-${{ matrix.arch }}.tar.gz.sha256
