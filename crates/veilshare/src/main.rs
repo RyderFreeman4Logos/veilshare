@@ -193,7 +193,8 @@ async fn init(paths: &Paths, args: Init) -> Result<()> {
             "missing local identity; refusing to replace existing vault"
         );
         let head = remote.initialize_branch().await?;
-        remote.check_baseline(&head, "", &None).await?;
+        let tree = remote.tree(&head).await?;
+        remote.check_baseline(&tree, "", &None).await?;
         let generated = create_vault(&now()?)?;
         let vault = LocalVault {
             identity: generated.identity.to_string(),
@@ -221,14 +222,15 @@ async fn init(paths: &Paths, args: Init) -> Result<()> {
     let state = publisher.db.state()?.context("missing vault state")?;
     if state.feed_digest.is_none() {
         let head = publisher.remote.initialize_branch().await?;
+        let tree = publisher.remote.tree(&head).await?;
         publisher
             .remote
-            .check_baseline(&head, &state.envelope_digest, &None)
+            .check_baseline(&tree, &state.envelope_digest, &None)
             .await?;
         files.insert(ENVELOPE.into(), Some(load_vault(paths)?.envelope.clone()));
         publisher.publish_feed(files, state).await?;
     }
-    let head = publisher.inspect_remote().await?;
+    let (head, _) = publisher.inspect_remote().await?;
     println!("Vault initialized; GitHub ref verified at {head}. Pages availability is separate.");
     if args.show_capability {
         publisher.remote.verify_viewer(&publisher.config).await?;
@@ -244,16 +246,16 @@ async fn upgrade(publisher: &mut Publisher) -> Result<()> {
     publisher.recover().await?;
     let state = publisher.db.state()?.context("vault is not initialized")?;
     ensure!(state.feed_digest.is_some(), "vault is not initialized");
-    let head = publisher.inspect_remote().await?;
+    let (_, tree) = publisher.inspect_remote().await?;
     let marker = publisher
         .remote
-        .file(&head, assets::MARKER, 1024)
+        .file(&tree, assets::MARKER, 1024)
         .await?
         .context("viewer ownership marker is missing")?;
     let marker_text = std::str::from_utf8(&marker)?;
     let index = publisher
         .remote
-        .file(&head, "index.html", 2 * 1024 * 1024)
+        .file(&tree, "index.html", 2 * 1024 * 1024)
         .await?
         .context("viewer index is missing")?;
     ensure!(
@@ -267,7 +269,7 @@ async fn upgrade(publisher: &mut Publisher) -> Result<()> {
     for (path, data) in &assets {
         let previous = publisher
             .remote
-            .file(&head, path, veilshare_core::wire::MAX_BLOB_BYTES)
+            .file(&tree, path, veilshare_core::wire::MAX_BLOB_BYTES)
             .await?;
         if let Some(previous) = previous {
             expected.insert(path.clone(), Some(digest(&previous)));

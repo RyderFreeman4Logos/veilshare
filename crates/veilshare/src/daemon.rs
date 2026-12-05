@@ -28,7 +28,7 @@ use zeroize::Zeroizing;
 use crate::{
     config::{Config, check_dir, now, random_hex},
     db::{Db, Pending, ShareReceipt, State},
-    github::{ExpectedFiles, Files, Github, digest},
+    github::{ExpectedFiles, Files, Github, Tree, digest},
 };
 
 pub struct Publisher {
@@ -81,32 +81,34 @@ impl Publisher {
                 && self.remote.installed(attempt, &head).await?
             {
                 if head != attempt.commit {
+                    let tree = self.remote.tree(&head).await?;
                     self.remote
                         .check_baseline(
-                            &head,
+                            &tree,
                             &pending.next.envelope_digest,
                             &pending.next.feed_digest,
                         )
                         .await?;
-                    self.remote.check_files(&head, &pending.files).await?;
+                    self.remote.check_files(&tree, &pending.files).await?;
                     self.remote
-                        .verify_expected_files(&head, &pending.expected_files, Some(&pending.files))
+                        .verify_expected_files(&tree, &pending.expected_files, Some(&pending.files))
                         .await?;
                 }
                 return self.db.finalize(&pending);
             }
+            let tree = self.remote.tree(&head).await?;
             self.remote
-                .check_baseline(&head, &baseline.envelope_digest, &baseline.feed_digest)
+                .check_baseline(&tree, &baseline.envelope_digest, &baseline.feed_digest)
                 .await?;
             self.remote
-                .verify_expected_files(&head, &pending.expected_files, None)
+                .verify_expected_files(&tree, &pending.expected_files, None)
                 .await?;
             if pending
                 .attempt
                 .as_ref()
                 .is_none_or(|attempt| attempt.parent != head)
             {
-                pending.attempt = Some(self.remote.prepare(&head, &pending.files).await?);
+                pending.attempt = Some(self.remote.prepare(&head, &tree, &pending.files).await?);
                 self.db.set_attempt(&pending)?;
             }
             let attempt = pending.attempt.as_ref().context("missing staged commit")?;
@@ -306,17 +308,18 @@ impl Publisher {
         Ok(true)
     }
 
-    pub async fn inspect_remote(&mut self) -> Result<String> {
+    pub async fn inspect_remote(&mut self) -> Result<(String, Tree)> {
         let head = self
             .remote
             .head()
             .await?
             .context("archive branch is missing")?;
         let state = self.state()?;
+        let tree = self.remote.tree(&head).await?;
         self.remote
-            .check_baseline(&head, &state.envelope_digest, &state.feed_digest)
+            .check_baseline(&tree, &state.envelope_digest, &state.feed_digest)
             .await?;
-        Ok(head)
+        Ok((head, tree))
     }
 
     fn share_response(
@@ -593,13 +596,14 @@ mod tests {
     };
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
-        matchers::{method, path},
+        matchers::{header, method, path, query_param},
     };
 
     const OLD: &str = "1111111111111111111111111111111111111111111111111111111111111111";
     const NEW: &str = "2222222222222222222222222222222222222222222222222222222222222222";
     const TREE: &str = "3333333333333333333333333333333333333333333333333333333333333333";
     const BLOB: &str = "4444444444444444444444444444444444444444444444444444444444444444";
+    const ENVELOPE_BLOB: &str = "5555555555555555555555555555555555555555555555555555555555555555";
     const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     fn chat() -> Value {
@@ -655,21 +659,42 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("GET"))
-            .and(path(format!("{base}/contents/{FEED_PATH}")))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(prior.to_vec()))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path(format!("{base}/contents/{}", crate::github::ENVELOPE)))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(envelope.clone()))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
             .and(path(format!("{base}/git/commits/{OLD}")))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"tree":{"sha":TREE}})))
             .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("{base}/git/trees/{TREE}")))
+            .and(query_param("recursive", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "sha": TREE, "truncated": false, "tree": [
+                    {"path": "data", "type": "tree", "mode": "040000", "sha": TREE},
+                    {"path": FEED_PATH, "type": "blob", "mode": "100644",
+                        "sha": BLOB, "size": prior.len()},
+                    {"path": crate::github::ENVELOPE, "type": "blob", "mode": "100644",
+                        "sha": ENVELOPE_BLOB, "size": envelope.len()}
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        for (oid, bytes) in [
+            (BLOB, prior.as_slice()),
+            (ENVELOPE_BLOB, envelope.as_slice()),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(format!("{base}/git/blobs/{oid}")))
+                .and(header("accept", "application/vnd.github.raw+json"))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes.to_vec()))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path(format!("{base}/contents/{FEED_PATH}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"stale ciphertext"))
+            .expect(0)
             .mount(&server)
             .await;
         for (resource, result, n) in [("blobs", BLOB, 2), ("trees", TREE, 1), ("commits", NEW, 1)] {
@@ -735,7 +760,7 @@ mod tests {
         }
         let tree = requests
             .iter()
-            .find(|r| r.url.path().ends_with("/git/trees"))
+            .find(|r| r.url.path().ends_with("/git/trees") && r.method.as_str() == "POST")
             .unwrap();
         let tree: Value = serde_json::from_slice(&tree.body)?;
         let paths: Vec<_> = tree["tree"]
