@@ -103,7 +103,28 @@ impl Config {
                     .any(|part| part.starts_with('.') || part.ends_with(".lock")),
             "invalid branch name"
         );
-        base_url(&self.pages_url, false)?;
+        let site = base_url(&self.pages_url, false)?;
+        ensure!(
+            site.port().is_none(),
+            "GitHub Pages uses the HTTPS default port"
+        );
+        let host = site.host_str().context("missing GitHub Pages host")?;
+        if host.ends_with(".github.io") {
+            ensure!(
+                self.canonical_site(&site),
+                "Pages URL belongs to a different GitHub repository"
+            );
+        } else {
+            ensure!(
+                site.path() == "/"
+                    && host.contains('.')
+                    && host.parse::<std::net::IpAddr>().is_err()
+                    && host
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')),
+                "a custom Pages domain must be an HTTPS domain root"
+            );
+        }
         ensure!(self.port != 0, "port must be nonzero");
         if let Some(socket) = &self.socket {
             ensure!(
@@ -112,6 +133,19 @@ impl Config {
             );
         }
         Ok(())
+    }
+
+    pub fn canonical_site(&self, url: &Url) -> bool {
+        let Some((owner, repo)) = self.repository.split_once('/') else {
+            return false;
+        };
+        let host = format!("{}.github.io", owner.to_ascii_lowercase());
+        let path = if repo.eq_ignore_ascii_case(&host) {
+            "/".to_owned()
+        } else {
+            format!("/{repo}/")
+        };
+        url.host_str() == Some(&host) && url.path() == path
     }
 }
 
@@ -243,5 +277,23 @@ mod tests {
         fs::set_permissions(&root, fs::Permissions::from_mode(0o755))?;
         assert!(check_dir(&root).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn rejects_a_different_github_pages_project() {
+        let mut config = Config {
+            repository: "Owner/archive".into(),
+            branch: "main".into(),
+            pages_url: "https://owner.github.io/archive/".into(),
+            port: 18421,
+            socket: None,
+        };
+        assert!(config.validate().is_ok());
+        config.pages_url = "https://other.github.io/archive/".into();
+        assert!(config.validate().is_err());
+        config.pages_url = "https://owner.github.io/wrong/".into();
+        assert!(config.validate().is_err());
+        config.pages_url = "https://192.0.2.1/".into();
+        assert!(config.validate().is_err());
     }
 }

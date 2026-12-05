@@ -24,7 +24,7 @@ use crate::{
     },
     daemon::Publisher,
     db::{Db, STOP_NONCES, State, WARN_NONCES},
-    github::{ENVELOPE, Github, digest},
+    github::{ENVELOPE, ExpectedFiles, Github, digest},
 };
 
 #[derive(Parser)]
@@ -166,6 +166,7 @@ async fn init(paths: &Paths, args: Init) -> Result<()> {
     };
     let remote = Github::new(&config, token.clone())?;
     remote.validate_repo(&config.repository).await?;
+    remote.verify_site(&config).await?;
     if !have_pat {
         private_write(&pat_path, token.as_bytes(), false)?;
     }
@@ -234,12 +235,46 @@ async fn upgrade(publisher: &mut Publisher) -> Result<()> {
     let state = publisher.db.state()?.context("vault is not initialized")?;
     ensure!(state.feed_digest.is_some(), "vault is not initialized");
     let head = publisher.inspect_remote().await?;
-    for old in publisher.remote.files(&head).await? {
-        if old.starts_with("assets/") && !assets.contains_key(&old) {
-            assets.insert(old, None);
+    let marker = publisher
+        .remote
+        .file(&head, assets::MARKER, 1024)
+        .await?
+        .context("viewer ownership marker is missing")?;
+    let marker_text = std::str::from_utf8(&marker)?;
+    let index = publisher
+        .remote
+        .file(&head, "index.html", 2 * 1024 * 1024)
+        .await?
+        .context("viewer index is missing")?;
+    ensure!(
+        marker_text.starts_with("VeilShare viewer ")
+            && marker_text.lines().nth(1) == Some(digest(&index).as_str()),
+        "the current viewer index has changed outside VeilShare"
+    );
+    let mut expected = ExpectedFiles::new();
+    // shortcut: keep old hashed assets until an explicit garbage collector owns them.
+    for (path, data) in &assets {
+        let previous = publisher
+            .remote
+            .file(&head, path, veilshare_core::wire::MAX_BLOB_BYTES)
+            .await?;
+        if let Some(previous) = previous {
+            if path == ".nojekyll" || Some(&previous) == data.as_ref() {
+                continue;
+            }
+            ensure!(
+                !path.starts_with("assets/"),
+                "a hashed viewer asset would replace unrelated content"
+            );
+            expected.insert(path.clone(), Some(digest(&previous)));
+        } else {
+            expected.insert(path.clone(), None);
         }
     }
-    publisher.stage(assets, state).await?;
+    assets.retain(|path, _| expected.contains_key(path));
+    if !assets.is_empty() {
+        publisher.stage_assets(assets, state, expected).await?;
+    }
     println!("Viewer assets updated; the vault and feed were preserved.");
     Ok(())
 }

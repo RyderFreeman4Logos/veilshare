@@ -16,6 +16,22 @@ const USER_AGENT: &str = concat!("VeilShare/", env!("CARGO_PKG_VERSION"));
 const VIEWER_MARKER: &str = ".veilshare-viewer";
 
 pub type Files = BTreeMap<String, Option<Vec<u8>>>;
+pub type ExpectedFiles = BTreeMap<String, Option<String>>;
+
+#[derive(Deserialize)]
+struct Site {
+    html_url: String,
+    cname: Option<String>,
+    source: SiteSource,
+    public: bool,
+    https_enforced: bool,
+}
+
+#[derive(Deserialize)]
+struct SiteSource {
+    branch: String,
+    path: String,
+}
 
 pub struct Github {
     client: Client,
@@ -218,6 +234,42 @@ impl Github {
                 && !name.eq_ignore_ascii_case("RyderFreeman4Logos/veilshare-template"),
             "source and template repositories cannot contain vault data"
         );
+        Ok(())
+    }
+
+    pub async fn verify_site(&self, config: &Config) -> Result<()> {
+        let url = crate::config::base_url(&config.pages_url, false)?;
+        if config.canonical_site(&url) {
+            return Ok(());
+        }
+        let site: Site = self
+            .json(Method::GET, &["pages"], None)
+            .await
+            .context("custom domains require Pages read permission to verify their binding")?;
+        let site_url =
+            Url::parse(&site.html_url).map_err(|_| anyhow!("invalid custom Pages site"))?;
+        ensure!(
+            site.public
+                && site.https_enforced
+                && site_url == url
+                && site.cname.as_deref() == url.host_str()
+                && site.source.branch == config.branch
+                && site.source.path == "/",
+            "custom domain does not match the configured public HTTPS Pages root"
+        );
+        Ok(())
+    }
+
+    pub async fn verify_expected_files(&self, head: &str, expected: &ExpectedFiles) -> Result<()> {
+        for (path, expected) in expected {
+            let old = self
+                .file(head, path, veilshare_core::wire::MAX_BLOB_BYTES)
+                .await?;
+            ensure!(
+                &old.as_deref().map(digest) == expected,
+                "a viewer path changed during publication"
+            );
+        }
         Ok(())
     }
 

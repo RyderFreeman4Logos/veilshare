@@ -1,11 +1,11 @@
-use std::{fs, os::unix::fs::OpenOptionsExt, path::Path};
+use std::{fs, path::Path};
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use veilshare_core::{lineage::ShareRecord, schema::FeedManifest};
 
-use crate::github::{Attempt, Files};
+use crate::github::{Attempt, ExpectedFiles, Files};
 
 /// About 1.8e-15 collision probability at this cap for uniformly random 96-bit nonces.
 pub const STOP_NONCES: u32 = 1 << 24;
@@ -26,6 +26,8 @@ pub struct Pending {
     pub next: State,
     pub attempt: Option<Attempt>,
     pub receipt: Option<ShareReceipt>,
+    #[serde(default)]
+    pub expected_files: ExpectedFiles,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -59,20 +61,11 @@ impl Db {
             exists || allow_create,
             "vault state missing; refusing to reset nonce budget"
         );
-        if !exists {
-            fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(path)?
-                .sync_all()?;
-            fs::File::open(path.parent().context("invalid database path")?)?.sync_all()?;
-        }
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-        let conn = Connection::open_with_flags(path, flags)?;
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
         if !exists {
-            conn.execute_batch(
+            let parent = path.parent().context("invalid database path")?;
+            let temporary = tempfile::NamedTempFile::new_in(parent)?;
+            Connection::open_with_flags(temporary.path(), flags)?.execute_batch(
                 "BEGIN IMMEDIATE;
                  CREATE TABLE control (slot INTEGER PRIMARY KEY CHECK(slot=1),
                    consumed INTEGER NOT NULL CHECK(consumed>=0), state TEXT, pending TEXT);
@@ -81,7 +74,12 @@ impl Db {
                  PRAGMA user_version=1;
                  COMMIT;",
             )?;
+            temporary.as_file().sync_all()?;
+            temporary.persist_noclobber(path)?;
+            fs::File::open(parent)?.sync_all()?;
         }
+        let conn = Connection::open_with_flags(path, flags)?;
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
         let version: u32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         ensure!(version == 1, "unknown or incomplete vault database version");
         Ok(Self(conn))
