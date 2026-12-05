@@ -231,6 +231,7 @@ async fn init(paths: &Paths, args: Init) -> Result<()> {
     let head = publisher.inspect_remote().await?;
     println!("Vault initialized; GitHub ref verified at {head}. Pages availability is separate.");
     if args.show_capability {
+        publisher.remote.verify_viewer(&publisher.config).await?;
         let mut url = config::base_url(&publisher.config.pages_url, false)?;
         url.set_fragment(Some(&format!("key={}", publisher.identity.trim())));
         println!("{url}");
@@ -262,25 +263,29 @@ async fn upgrade(publisher: &mut Publisher) -> Result<()> {
     );
     let mut expected = ExpectedFiles::new();
     // shortcut: keep old hashed assets until an explicit garbage collector owns them.
+    let mut unchanged = Vec::new();
     for (path, data) in &assets {
         let previous = publisher
             .remote
             .file(&head, path, veilshare_core::wire::MAX_BLOB_BYTES)
             .await?;
         if let Some(previous) = previous {
+            expected.insert(path.clone(), Some(digest(&previous)));
             if path == ".nojekyll" || Some(&previous) == data.as_ref() {
+                unchanged.push(path.clone());
                 continue;
             }
             ensure!(
                 !path.starts_with("assets/"),
                 "a hashed viewer asset would replace unrelated content"
             );
-            expected.insert(path.clone(), Some(digest(&previous)));
         } else {
             expected.insert(path.clone(), None);
         }
     }
-    assets.retain(|path, _| expected.contains_key(path));
+    for path in unchanged {
+        assets.remove(&path);
+    }
     if !assets.is_empty() {
         publisher.stage_assets(assets, state, expected).await?;
     }

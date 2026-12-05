@@ -19,7 +19,7 @@ use veilshare_core::{
 };
 
 use crate::{
-    assets::WEB,
+    assets::{WEB, index},
     config::{check_dir, random_hex, read_private},
     sync::viewer_manifest,
 };
@@ -113,11 +113,7 @@ async fn asset(Path(path): Path<String>) -> Response {
 
 pub async fn run(archive: PathBuf, port: u16) -> Result<()> {
     check_dir(&archive)?;
-    let index = WEB
-        .iter()
-        .find_map(|(name, bytes)| (*name == "index.html").then_some(*bytes))
-        .context("this executable does not contain the viewer build")?;
-    let index = std::str::from_utf8(index)?;
+    let index = std::str::from_utf8(index()?)?;
     ensure!(
         index.contains("<head>"),
         "viewer entrypoint does not have a head element"

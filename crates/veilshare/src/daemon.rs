@@ -89,6 +89,9 @@ impl Publisher {
                         )
                         .await?;
                     self.remote.check_files(&head, &pending.files).await?;
+                    self.remote
+                        .verify_expected_files(&head, &pending.expected_files, Some(&pending.files))
+                        .await?;
                 }
                 return self.db.finalize(&pending);
             }
@@ -96,7 +99,7 @@ impl Publisher {
                 .check_baseline(&head, &baseline.envelope_digest, &baseline.feed_digest)
                 .await?;
             self.remote
-                .verify_expected_files(&head, &pending.expected_files)
+                .verify_expected_files(&head, &pending.expected_files, None)
                 .await?;
             if pending
                 .attempt
@@ -182,6 +185,7 @@ impl Publisher {
             "force-new requires an idempotency key"
         );
         self.remote.verify_site(&self.config).await?;
+        self.remote.verify_viewer(&self.config).await?;
         self.recover().await?;
         let fingerprint = operation
             .as_ref()
@@ -612,6 +616,11 @@ mod tests {
     async fn lost_ref_response_recovers_without_duplicate_force_new() -> Result<()> {
         let server = MockServer::start().await;
         let remote = Github::mock(&server.uri())?;
+        Mock::given(method("GET"))
+            .and(path("/repos/test/archive/viewer/"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"fixture viewer"))
+            .mount(&server)
+            .await;
         let temp = tempfile::tempdir()?;
         let db_path = temp.path().join("state.db");
         let db = Db::open(&db_path, true)?;
