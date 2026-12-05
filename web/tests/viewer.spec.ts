@@ -189,7 +189,14 @@ test('opens a real hybrid age vault and renders a nested deep link without sendi
     nodes.slice(0, 3).map((node) => node.querySelector('summary')?.textContent ?? node.className),
   )).toEqual(['Structured reasoning', 'Synthetic tool · done', 'message-body']);
   await context.grantPermissions(['clipboard-read', 'clipboard-write']);
-  await page.getByRole('button', { name: 'Copy link', exact: true }).click();
+  const copyLink = page.getByRole('button', { name: 'Copy link', exact: true });
+  await page.evaluate(() => navigator.clipboard.writeText('fixture clipboard'));
+  const initialUrl = page.url();
+  await page.evaluate((url) => history.replaceState(null, '', url), url('#s=' + childId + '&key=' + anotherIdentity));
+  await copyLink.click();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('fixture clipboard');
+  await page.evaluate((url) => history.replaceState(null, '', url), initialUrl);
+  await copyLink.click();
   await expect(page.locator('#status')).toHaveText('Link copied.');
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(url('#s=' + childId + '&key=' + identity));
   await page.getByRole('button', { name: 'Copy as Markdown' }).click();
