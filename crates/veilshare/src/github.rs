@@ -1,0 +1,512 @@
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use reqwest::{Client, Method, Response, StatusCode, Url, redirect::Policy};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
+use crate::config::Config;
+
+pub const ENVELOPE: &str = "data/vault.key.age";
+const USER_AGENT: &str = concat!("VeilShare/", env!("CARGO_PKG_VERSION"));
+const VIEWER_MARKER: &str = ".veilshare-viewer";
+
+pub type Files = BTreeMap<String, Option<Vec<u8>>>;
+
+pub struct Github {
+    client: Client,
+    token: Zeroizing<String>,
+    base: Url,
+    branch: String,
+}
+
+#[derive(Deserialize)]
+struct Repo {
+    full_name: String,
+    default_branch: String,
+    private: bool,
+}
+
+#[derive(Deserialize)]
+struct ObjectRef {
+    object: Object,
+}
+
+#[derive(Deserialize)]
+struct Object {
+    sha: String,
+}
+
+#[derive(Deserialize)]
+struct Commit {
+    tree: Object,
+}
+
+#[derive(Deserialize)]
+struct Tree {
+    truncated: bool,
+    tree: Vec<TreeEntry>,
+}
+
+#[derive(Deserialize)]
+struct TreeEntry {
+    path: String,
+    #[serde(rename = "type")]
+    kind: String,
+    mode: String,
+}
+
+#[derive(Serialize)]
+struct Change<'a> {
+    path: &'a str,
+    mode: &'static str,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    sha: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Attempt {
+    pub parent: String,
+    pub commit: String,
+}
+
+pub fn digest(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+pub fn archive_client() -> Result<Client> {
+    Ok(Client::builder()
+        .user_agent(USER_AGENT)
+        .redirect(Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(60))
+        .build()?)
+}
+
+async fn safe_response(response: Response, label: &'static str) -> Result<Response> {
+    let status = response.status();
+    if !status.is_success() {
+        let retry = response
+            .headers()
+            .get("retry-after")
+            .and_then(|val| val.to_str().ok())
+            .and_then(|val| val.parse::<u32>().ok());
+        bail!(
+            "{label}: HTTP {status}{}",
+            retry.map_or_else(String::new, |n| format!(" (retry after {n}s)"))
+        );
+    }
+    Ok(response)
+}
+
+pub async fn limited_body(mut response: Response, cap: usize) -> Result<Vec<u8>> {
+    ensure!(
+        response
+            .content_length()
+            .is_none_or(|len| len <= cap as u64),
+        "response exceeds size limit"
+    );
+    let mut result = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| anyhow!("response body unavailable"))?
+    {
+        ensure!(
+            result.len().saturating_add(chunk.len()) <= cap,
+            "response exceeds size limit"
+        );
+        result.extend_from_slice(&chunk);
+    }
+    Ok(result)
+}
+
+impl Github {
+    pub fn new(config: &Config, token: Zeroizing<String>) -> Result<Self> {
+        config.validate()?;
+        ensure!(
+            token.starts_with("github_pat_")
+                && token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+            "a fine-grained GitHub PAT is required"
+        );
+        Ok(Self {
+            client: archive_client()?,
+            token,
+            base: Url::parse(&format!(
+                "https://api.github.com/repos/{}/",
+                config.repository
+            ))?,
+            branch: config.branch.clone(),
+        })
+    }
+
+    fn url<'a>(&self, segments: impl IntoIterator<Item = &'a str>) -> Result<Url> {
+        let mut url = self.base.clone();
+        url.path_segments_mut()
+            .map_err(|_| anyhow!("invalid GitHub URL"))?
+            .pop_if_empty()
+            .extend(segments);
+        Ok(url)
+    }
+
+    async fn request(
+        &self,
+        method: Method,
+        url: Url,
+        accept: &str,
+        body: Option<Value>,
+    ) -> Result<Response> {
+        let mut req = self
+            .client
+            .request(method, url)
+            .bearer_auth(self.token.as_str())
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .header("Accept", accept);
+        if let Some(body) = body {
+            req = req.json(&body);
+        }
+        req.send().await.map_err(|e| {
+            if e.is_timeout() {
+                anyhow!("GitHub request timed out")
+            } else {
+                anyhow!("GitHub request failed")
+            }
+        })
+    }
+
+    async fn json<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        segments: &[&str],
+        body: Option<Value>,
+    ) -> Result<T> {
+        let response = self
+            .request(
+                method,
+                self.url(segments.iter().copied())?,
+                "application/vnd.github+json",
+                body,
+            )
+            .await?;
+        let bytes = limited_body(
+            safe_response(response, "GitHub API").await?,
+            16 * 1024 * 1024,
+        )
+        .await?;
+        serde_json::from_slice(&bytes).map_err(|_| anyhow!("unexpected GitHub JSON response"))
+    }
+
+    pub async fn validate_repo(&self, name: &str) -> Result<()> {
+        let repo: Repo = self.json(Method::GET, &[], None).await?;
+        ensure!(
+            repo.full_name.eq_ignore_ascii_case(name),
+            "GitHub resolved a different repository"
+        );
+        ensure!(
+            !repo.private,
+            "the deployment repository must serve a public Pages archive"
+        );
+        ensure!(
+            !name.eq_ignore_ascii_case("RyderFreeman4Logos/veilshare")
+                && !name.eq_ignore_ascii_case("RyderFreeman4Logos/veilshare-template"),
+            "source and template repositories cannot contain vault data"
+        );
+        Ok(())
+    }
+
+    pub async fn head(&self) -> Result<Option<String>> {
+        let url = self.url(
+            ["git", "ref", "heads"]
+                .into_iter()
+                .chain(self.branch.split('/')),
+        )?;
+        let response = self
+            .request(Method::GET, url, "application/vnd.github+json", None)
+            .await?;
+        if matches!(
+            response.status(),
+            StatusCode::NOT_FOUND | StatusCode::CONFLICT
+        ) {
+            return Ok(None);
+        }
+        let bytes = limited_body(safe_response(response, "read Git ref").await?, 65536).await?;
+        let result: ObjectRef =
+            serde_json::from_slice(&bytes).context("invalid Git ref response")?;
+        checked_oid(result.object.sha).map(Some)
+    }
+
+    pub async fn initialize_branch(&self) -> Result<String> {
+        if let Some(head) = self.head().await? {
+            return Ok(head);
+        }
+        let repo: Repo = self.json(Method::GET, &[], None).await?;
+        ensure!(
+            self.branch == repo.default_branch,
+            "empty repository requires its configured default branch"
+        );
+        let response = self
+            .request(
+                Method::GET,
+                self.url(["branches"])?,
+                "application/vnd.github+json",
+                None,
+            )
+            .await?;
+        let entries: Vec<Value> = serde_json::from_slice(
+            &limited_body(safe_response(response, "list branches").await?, 128_000).await?,
+        )?;
+        ensure!(
+            entries.is_empty(),
+            "target branch is missing from a non-empty repository"
+        );
+        let response = self
+            .request(
+                Method::PUT,
+                self.url(["contents", ".nojekyll"])?,
+                "application/vnd.github+json",
+                Some(
+                    json!({"message":"Initialize static archive", "content":STANDARD.encode(b"\n"),
+                    "author":person(), "committer":person()}),
+                ),
+            )
+            .await?;
+        safe_response(response, "initialize empty branch").await?;
+        self.head()
+            .await?
+            .context("GitHub did not create the requested branch")
+    }
+
+    pub async fn file(&self, head: &str, path: &str, cap: usize) -> Result<Option<Vec<u8>>> {
+        check_path(path)?;
+        let mut url = self.url(std::iter::once("contents").chain(path.split('/')))?;
+        url.query_pairs_mut().append_pair("ref", head);
+        let response = self
+            .request(Method::GET, url, "application/vnd.github.raw+json", None)
+            .await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        limited_body(safe_response(response, "read Git file").await?, cap)
+            .await
+            .map(Some)
+    }
+
+    pub async fn files(&self, head: &str) -> Result<Vec<String>> {
+        let commit: Commit = self
+            .json(Method::GET, &["git", "commits", head], None)
+            .await?;
+        let tree = checked_oid(commit.tree.sha)?;
+        let mut url = self.url(["git", "trees", &tree])?;
+        url.query_pairs_mut().append_pair("recursive", "1");
+        let response = self
+            .request(Method::GET, url, "application/vnd.github+json", None)
+            .await?;
+        let tree: Tree = serde_json::from_slice(
+            &limited_body(
+                safe_response(response, "read deployment tree").await?,
+                16 * 1024 * 1024,
+            )
+            .await?,
+        )?;
+        ensure!(!tree.truncated, "deployment tree is too large");
+        tree.tree
+            .into_iter()
+            .filter(|item| item.kind != "tree")
+            .map(|entry| {
+                ensure!(
+                    entry.kind == "blob" && entry.mode == "100644",
+                    "deployment tree contains a non-regular file"
+                );
+                check_path(&entry.path)?;
+                Ok(entry.path)
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub fn mock(uri: &str) -> Result<Self> {
+        Ok(Self {
+            client: archive_client()?,
+            token: Zeroizing::new("github_pat_synthetic_test".to_owned()),
+            base: Url::parse(&format!("{uri}/repos/test/archive/"))?,
+            branch: "main".into(),
+        })
+    }
+
+    pub async fn prepare(&self, parent: &str, files: &Files) -> Result<Attempt> {
+        let commit: Commit = self
+            .json(Method::GET, &["git", "commits", parent], None)
+            .await?;
+        let base_tree = checked_oid(commit.tree.sha)?;
+        let mut tree = Vec::new();
+        for (path, data) in files {
+            check_path(path)?;
+            let sha = match data {
+                Some(data) => {
+                    let object: Object = self
+                        .json(
+                            Method::POST,
+                            &["git", "blobs"],
+                            Some(json!({ "content": STANDARD.encode(data), "encoding": "base64" })),
+                        )
+                        .await?;
+                    Some(checked_oid(object.sha)?)
+                }
+                None => None,
+            };
+            tree.push(Change {
+                path,
+                mode: "100644",
+                kind: "blob",
+                sha,
+            });
+        }
+        let new_tree: Object = self
+            .json(
+                Method::POST,
+                &["git", "trees"],
+                Some(json!({"base_tree":base_tree, "tree":tree})),
+            )
+            .await?;
+        let new_tree = checked_oid(new_tree.sha)?;
+        let result: Object = self.json(Method::POST, &["git", "commits"], Some(json!({
+            "message": "Update VeilShare archive",
+            "tree": new_tree, "parents": [parent], "author": person(), "committer": person(),
+        }))).await?;
+        Ok(Attempt {
+            parent: parent.to_owned(),
+            commit: checked_oid(result.sha)?,
+        })
+    }
+
+    pub async fn apply(&self, attempt: &Attempt) -> Result<()> {
+        let url = self.url(
+            ["git", "refs", "heads"]
+                .into_iter()
+                .chain(self.branch.split('/')),
+        )?;
+        let response = self
+            .request(
+                Method::PATCH,
+                url,
+                "application/vnd.github+json",
+                Some(json!({"sha":attempt.commit,"force":false})),
+            )
+            .await?;
+        safe_response(response, "advance Git ref").await?;
+        Ok(())
+    }
+
+    pub async fn installed(&self, attempt: &Attempt, remote: &str) -> Result<bool> {
+        if remote == attempt.commit {
+            return Ok(true);
+        }
+        if remote == attempt.parent {
+            return Ok(false);
+        }
+        let range = format!("{}...{remote}", attempt.commit);
+        let comparison: Value = self.json(Method::GET, &["compare", &range], None).await?;
+        Ok(matches!(
+            comparison["status"].as_str(),
+            Some("ahead" | "identical")
+        ))
+    }
+
+    pub async fn check_baseline(
+        &self,
+        head: &str,
+        envelope: &str,
+        feed: &Option<String>,
+    ) -> Result<()> {
+        let remote_envelope = self.file(head, ENVELOPE, 65536).await?;
+        let remote_feed = self
+            .file(
+                head,
+                veilshare_core::wire::FEED_PATH,
+                veilshare_core::wire::MAX_BLOB_BYTES,
+            )
+            .await?;
+        let observed_feed = remote_feed.as_deref().map(digest);
+        let envelope_valid = remote_envelope.as_deref().map(digest).as_deref() == Some(envelope);
+        if feed.is_some() {
+            ensure!(
+                envelope_valid && &observed_feed == feed,
+                "deployment vault diverged from local state"
+            );
+        } else {
+            ensure!(
+                remote_envelope.is_none() && observed_feed.is_none(),
+                "deployment already contains vault data"
+            );
+            let files = self.files(head).await?;
+            let marked = files.iter().any(|path| path == VIEWER_MARKER);
+            ensure!(
+                files.iter().all(|path| path == ".nojekyll"
+                    || (marked
+                        && (matches!(path.as_str(), VIEWER_MARKER | "README.md" | "index.html")
+                            || path.starts_with("assets/")))),
+                "initialization would overwrite unrelated repository content"
+            );
+            if marked {
+                let marker = self.file(head, VIEWER_MARKER, 1024).await?;
+                ensure!(
+                    marker
+                        .as_deref()
+                        .is_some_and(|bytes| bytes.starts_with(b"VeilShare viewer ")),
+                    "invalid deployment template marker"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn check_files(&self, head: &str, files: &Files) -> Result<()> {
+        for (path, bytes) in files {
+            let limit = bytes
+                .as_ref()
+                .map_or(veilshare_core::wire::MAX_BLOB_BYTES, Vec::len);
+            let observed = self.file(head, path, limit).await?;
+            ensure!(
+                &observed == bytes,
+                "remote archive content changed during recovery"
+            );
+        }
+        Ok(())
+    }
+}
+
+fn person() -> Value {
+    json!({"name": "VeilShare", "email": "veilshare@users.noreply.github.com"})
+}
+
+fn checked_oid(sha: String) -> Result<String> {
+    ensure!(
+        sha.len() == 40
+            && sha
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "invalid Git object ID"
+    );
+    Ok(sha)
+}
+
+fn check_path(path: &str) -> Result<()> {
+    ensure!(
+        path.len() <= 512
+            && path.split('/').all(|part| !part.is_empty()
+                && part != "."
+                && part != ".."
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))),
+        "invalid repository path"
+    );
+    Ok(())
+}
