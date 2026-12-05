@@ -1,0 +1,10 @@
+/target/
+**/__pycache__/
+/web/node_modules/
+/web/dist/
+/web/vendor/
+.env
+*.pem
+*.key
+*.db
+*.db-*
