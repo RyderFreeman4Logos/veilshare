@@ -134,7 +134,8 @@ aside input, aside select { width: 100%; }
 .session-button[aria-current] { background: var(--accent-bg); border-color: var(--line); }
 .session-title { overflow-wrap: anywhere; display: block; line-height: 1.3; margin-bottom: .15rem; }
 #conversation { padding: clamp(1rem, 3vw, 2rem); }
-.conversation-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 1rem; }
+.conversation-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: .5rem 1rem; }
+.conversation-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
 .conversation-top p { margin: 0 0 1.2rem; }
 .conversation-top button { flex: 0 0 auto; }
 

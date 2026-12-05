@@ -20,7 +20,7 @@ File integrations/openwebui/veilshare_action.py. Goal: ultra-thin Action Functio
 3. Validate user access to that chat. Load full stored chat via the supported Chats model method (original proposal: Chats.get_chat_by_id(chat_id)), not truncated body\["messages"\].
 4. Traverse history.messages mapping using parentId from clicked target to root; guard cycle/missing parent; reverse. Reject invalid or still-incomplete selected snapshots rather than silently exporting the wrong branch.
 5. Whitelist exportable fields, preserve available raw content and structured reasoning/tools/sources/usage. Explicit opt-in to system prompt. No local email, avatar base64, file paths, auth or hidden settings. Treat embedded tool result data as potentially sensitive. No model inference, automatic publishing, or retrieving private internal reasoning not actually stored.
-6. POST authenticated local request with finite timeout; present the resulting URL, operation status, revision and count using supported **event_emitter** notifications. Ensure any persistence of notification text is understood: capability secret must never be echoed into chat content, debug logs, or future model context.
+6. POST an authenticated local request with a finite timeout. Present the URL in a private dialog with a Copy link button. Send operation status, revision and count in a separate notification. Keep the capability out of chat content, debug logs and future model context.
 7. For Docker, document loopback vs bridge vs host network and the supported local transport. Provide example compose/volume configuration tested against actual supported releases.
 
 ## Static viewer
@@ -45,7 +45,7 @@ Fetch data/vault.key.age once; unwrap using minimal Rust WASM and import the res
 - Dark/light themes, responsive sidebar with title/model search, sort by updated date, selectable session, fork badge linking to visible parent when present.
 - Chat bubbles by role; Markdown, code highlighting, KaTeX (trust disabled), collapsible reasoning blocks and tool cards with safely formatted arguments/results. Keep raw JSON export and copy-as-Markdown. Provide loading, malformed-key, bad-tag, stale-manifest and capacity error states.
 - Parse structured reasoning_content, tool_calls and sources first; support legacy embedded details type=reasoning / type=tool_calls and think blocks as inert data. Parse without executing markup; preserve raw fallback and avoid double-rendering. No dynamic code execution or rendering live HTML from tools.
-- User-visible copy/export requires explicit click. External hyperlinks must not carry fragments/referrer; prefer inert or explicitly confirmed external navigation. Do not auto-load remote image URLs, even when Markdown requests them.
+- Show collapsible reasoning and tool calls above the reply. Copy and export require a user click. Copy link is available on a conversation opened with a visible capability fragment. Hide key in URL also removes the Copy link button. External hyperlinks must not carry fragments or a referrer. Keep external images inert.
 
 ### CSP and sanitization
 

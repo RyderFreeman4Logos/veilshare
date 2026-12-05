@@ -20,7 +20,7 @@ const ui = {
   search: get<HTMLInputElement>('search'), sort: get<HTMLSelectElement>('sort'),
   sessions: get('sessions'), listStatus: get('list-status'), conversation: get('conversation'),
   title: get('conversation-title'), meta: get('conversation-meta'), messages: get('messages'),
-  fork: get<HTMLButtonElement>('fork'), exports: get('exports'),
+  fork: get<HTMLButtonElement>('fork'), copyLink: get<HTMLButtonElement>('copy-link'), exports: get('exports'),
   hideKey: get<HTMLButtonElement>('hide-key'), theme: get<HTMLButtonElement>('theme'),
 };
 
@@ -61,6 +61,7 @@ function clearConversation() {
   ui.meta.textContent = '';
   ui.messages.replaceChildren();
   ui.fork.hidden = true;
+  ui.copyLink.hidden = true;
   ui.exports.hidden = true;
 }
 
@@ -166,6 +167,7 @@ async function select(id?: string, focus = false) {
     ui.messages.append(sessionNodes(value));
     const parentId = value.forked_from;
     ui.fork.hidden = !parentId || !archive.sessions.some((item) => item.share_id === parentId);
+    ui.copyLink.hidden = ui.hideKey.hidden;
     ui.exports.hidden = false;
     status('');
     if (focus) ui.title.focus();
@@ -293,7 +295,22 @@ ui.fork.addEventListener('click', () => {
 ui.hideKey.addEventListener('click', () => {
   writeRoute({ shareId: selected ?? parseFragment(location.hash).shareId }, true);
   ui.hideKey.hidden = true;
+  ui.copyLink.hidden = true;
   status('Key hidden from this URL. Earlier links may remain in your browser history or clipboard.');
+});
+
+ui.copyLink.addEventListener('click', async () => {
+  if (!snapshot || ui.hideKey.hidden) return;
+  try {
+    const { key } = parseFragment(location.hash);
+    if (!key) return;
+    const url = new URL(location.pathname, location.origin);
+    url.hash = new URLSearchParams({ s: snapshot.share_id, key }).toString();
+    await navigator.clipboard.writeText(url.href);
+    status('Link copied.');
+  } catch {
+    status('Could not copy the link. You can copy it from the address bar.', true);
+  }
 });
 
 ui.theme.addEventListener('click', () => {

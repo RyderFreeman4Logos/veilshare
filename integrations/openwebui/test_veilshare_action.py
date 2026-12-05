@@ -359,7 +359,7 @@ class ActionTests(unittest.IsolatedAsyncioTestCase):
         self.action = action.Action()
         self.lookup = AsyncMock(return_value=fixture())
         self.emitter = AsyncMock()
-        self.dialog = AsyncMock(return_value={"confirmed": True})
+        self.dialog = AsyncMock(return_value=True)
         self.body = {
             "chat_id": "chat",
             "id": "answer",
@@ -389,7 +389,7 @@ class ActionTests(unittest.IsolatedAsyncioTestCase):
         async def hold_dialog(_):
             dialog_open.set()
             await dismiss_dialog.wait()
-            return {"confirmed": True}
+            return True
 
         self.dialog.side_effect = hold_dialog
         result, publish = await self.invoke()
@@ -398,14 +398,28 @@ class ActionTests(unittest.IsolatedAsyncioTestCase):
         self.lookup.assert_awaited_once_with("chat", "owner")
         self.assertNotIn("forged prompt", json.dumps(publish.call_args.args[1]))
         event = self.dialog.call_args.args[0]
-        self.assertEqual(event["type"], "input")
+        self.assertEqual(event["type"], "execute")
         self.assertEqual(event["data"]["session_id"], "socket")
-        self.assertEqual(event["data"]["value"], SYNTHETIC_LINK)
+        self.assertIn("const link = " + json.dumps(SYNTHETIC_LINK), event["data"]["code"])
+        self.assertIn("navigator.clipboard.writeText(link)", event["data"]["code"])
         self.emitter.assert_not_awaited()
         dismiss_dialog.set()
         await asyncio.gather(*self.action.dialogs)
         self.assertNotIn(SYNTHETIC_IDENTITY, str(self.emitter.call_args_list))
         self.assertEqual(self.emitter.call_args.args[0]["data"]["type"], "success")
+
+    async def test_input_dialog_fallback_keeps_link_private(self):
+        self.action.valves.allowed_user_ids = "owner"
+        self.dialog.side_effect = [False, {"confirmed": True}]
+        result, _ = await self.invoke()
+        await asyncio.gather(*self.action.dialogs)
+        self.assertIsNone(result)
+        self.assertEqual(self.dialog.await_count, 2)
+        event = self.dialog.call_args.args[0]
+        self.assertEqual(event["type"], "input")
+        self.assertEqual(event["data"]["session_id"], "socket")
+        self.assertEqual(event["data"]["value"], SYNTHETIC_LINK)
+        self.assertNotIn(SYNTHETIC_IDENTITY, str(self.emitter.call_args_list))
 
     async def test_default_deny_and_disconnected_browser_prevent_lookup(self):
         result, publish = await self.invoke()

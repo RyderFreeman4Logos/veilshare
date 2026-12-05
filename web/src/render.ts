@@ -175,11 +175,6 @@ export function sessionNodes(snapshot: SessionSnapshot): DocumentFragment {
     const header = element('h3', role, 'message-heading');
     if (message.model) header.append(element('span', message.model, 'model-name'));
     article.append(header);
-    if (display.content) {
-      const body = element('div', undefined, 'message-body');
-      body.append(renderMarkdown(display.content));
-      article.append(body);
-    }
     for (const reasoning of display.reasoning) {
       const details = fold(reasoning.summary || 'Reasoning');
       if (reasoning.text) details.append(element('pre', reasoning.text, 'raw-data'));
@@ -190,6 +185,11 @@ export function sessionNodes(snapshot: SessionSnapshot): DocumentFragment {
       dataBlock(details, 'Arguments', tool.arguments);
       dataBlock(details, 'Result', tool.result);
       article.append(details);
+    }
+    if (display.content) {
+      const body = element('div', undefined, 'message-body');
+      body.append(renderMarkdown(display.content));
+      article.append(body);
     }
     if (message.sources?.length) {
       const sources = fold('Sources');
@@ -225,7 +225,7 @@ export function toMarkdown(snapshot: SessionSnapshot): string {
   if (snapshot.system_prompt != null) output.push('## System prompt', fenced(snapshot.system_prompt));
   for (const message of snapshot.messages) {
     const display = presentation(message);
-    output.push('## ' + message.role + (message.model ? ' · ' + message.model : ''), display.content);
+    output.push('## ' + message.role + (message.model ? ' · ' + message.model : ''));
     for (const reasoning of display.reasoning) {
       output.push('### ' + (reasoning.summary || 'Reasoning'), fenced(reasoning.text ?? ''));
     }
@@ -234,6 +234,7 @@ export function toMarkdown(snapshot: SessionSnapshot): string {
       if (tool.arguments != null) output.push('Arguments', fenced(tool.arguments));
       if (tool.result != null) output.push('Result', fenced(tool.result));
     }
+    if (display.content) output.push(display.content);
     if (message.sources?.length) output.push('### Sources', fenced(message.sources));
     if (message.attachments_meta?.length) output.push('### Attachments', fenced(message.attachments_meta));
     if (message.usage) output.push('### Usage', fenced(message.usage));
