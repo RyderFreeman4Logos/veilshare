@@ -620,13 +620,24 @@ fn person() -> Value {
 
 fn checked_oid(sha: String) -> Result<String> {
     ensure!(
-        sha.len() == 40
+        matches!(sha.len(), 40 | 64)
             && sha
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
         "invalid Git object ID"
     );
     Ok(sha)
+}
+
+#[cfg(test)]
+#[test]
+fn git_object_ids_support_sha1_and_sha256() {
+    for length in [40, 64] {
+        let oid = "a".repeat(length);
+        assert_eq!(checked_oid(oid.clone()).unwrap(), oid);
+        assert!(checked_oid("a".repeat(length - 1)).is_err());
+        assert!(checked_oid(format!("{}?", "a".repeat(length - 1))).is_err());
+    }
 }
 
 fn check_path(path: &str) -> Result<()> {
