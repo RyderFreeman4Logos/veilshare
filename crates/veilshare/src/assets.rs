@@ -1,8 +1,9 @@
 use anyhow::{Result, ensure};
 
-use crate::github::Files;
+use crate::github::{Files, digest};
 
 pub static WEB: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/web-assets.rs"));
+pub const MARKER: &str = ".veilshare-viewer";
 
 pub fn new_files() -> Result<Files> {
     ensure!(
@@ -14,13 +15,15 @@ pub fn new_files() -> Result<Files> {
         .map(|(path, bytes)| (path.to_string(), Some(bytes.to_vec())))
         .collect();
     files.insert(".nojekyll".into(), Some(Vec::new()));
-    files.insert(
-        ".veilshare-viewer".into(),
-        Some(
-            concat!("VeilShare viewer ", env!("CARGO_PKG_VERSION"), "\n")
-                .as_bytes()
-                .to_vec(),
-        ),
+    let index = WEB
+        .iter()
+        .find_map(|(path, bytes)| (*path == "index.html").then_some(*bytes))
+        .ok_or_else(|| anyhow::anyhow!("viewer build lacks index.html"))?;
+    let marker = format!(
+        "VeilShare viewer {}\n{}\n",
+        env!("CARGO_PKG_VERSION"),
+        digest(index)
     );
+    files.insert(MARKER.into(), Some(marker.into_bytes()));
     Ok(files)
 }

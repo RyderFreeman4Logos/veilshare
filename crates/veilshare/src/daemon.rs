@@ -3,8 +3,12 @@ use std::{fs, net::Ipv4Addr, path::Path, sync::Arc, time::Duration};
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path as AxumPath, State as AxumState, rejection::JsonRejection},
+    extract::{
+        DefaultBodyLimit, Path as AxumPath, Request as HttpRequest, State as AxumState,
+        rejection::JsonRejection,
+    },
     http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -12,7 +16,7 @@ use reqwest::Url;
 use serde::Serialize;
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use veilshare_core::{
     crypto::DataKey,
     lineage::{self, Decision, ShareRecord},
@@ -24,7 +28,7 @@ use zeroize::Zeroizing;
 use crate::{
     config::{Config, check_dir, now, random_hex},
     db::{Db, Pending, ShareReceipt, State},
-    github::{Files, Github, digest},
+    github::{ExpectedFiles, Files, Github, digest},
 };
 
 pub struct Publisher {
@@ -91,6 +95,9 @@ impl Publisher {
             self.remote
                 .check_baseline(&head, &baseline.envelope_digest, &baseline.feed_digest)
                 .await?;
+            self.remote
+                .verify_expected_files(&head, &pending.expected_files)
+                .await?;
             if pending
                 .attempt
                 .as_ref()
@@ -120,7 +127,17 @@ impl Publisher {
     }
 
     pub async fn stage(&mut self, files: Files, next: State) -> Result<()> {
-        self.stage_operation(files, next, None).await
+        self.stage_operation(files, next, None, ExpectedFiles::new())
+            .await
+    }
+
+    pub async fn stage_assets(
+        &mut self,
+        files: Files,
+        next: State,
+        expected: ExpectedFiles,
+    ) -> Result<()> {
+        self.stage_operation(files, next, None, expected).await
     }
 
     async fn stage_operation(
@@ -128,6 +145,7 @@ impl Publisher {
         files: Files,
         next: State,
         receipt: Option<ShareReceipt>,
+        expected_files: ExpectedFiles,
     ) -> Result<()> {
         self.db.stage(&Pending {
             id: random_hex::<16>()?,
@@ -135,6 +153,7 @@ impl Publisher {
             next,
             attempt: None,
             receipt,
+            expected_files,
         })?;
         self.recover().await
     }
@@ -162,6 +181,7 @@ impl Publisher {
             !request.is_force_new() || operation.is_some(),
             "force-new requires an idempotency key"
         );
+        self.remote.verify_site(&self.config).await?;
         self.recover().await?;
         let fingerprint = operation
             .as_ref()
@@ -258,7 +278,8 @@ impl Publisher {
         next.feed.generated_at = exported_at;
         let mut files = Files::from([(path, Some(encrypted))]);
         self.update_feed(&mut files, &mut next)?;
-        self.stage_operation(files, next, receipt(&result)).await?;
+        self.stage_operation(files, next, receipt(&result), ExpectedFiles::new())
+            .await?;
         Ok(result)
     }
 
@@ -353,6 +374,21 @@ fn authenticated(app: &App, headers: &HeaderMap) -> bool {
         .is_some_and(|given| bool::from(given.as_bytes().ct_eq(app.token.as_bytes())))
 }
 
+async fn require_auth(
+    AxumState(app): AxumState<App>,
+    request: HttpRequest,
+    next: Next,
+) -> Response {
+    if !authenticated(&app, request.headers()) {
+        return error(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "A valid local API token is required.",
+        );
+    }
+    next.run(request).await
+}
+
 async fn submit(app: App, work: Work) -> Response {
     let (reply, completed) = oneshot::channel();
     if app.queue.try_send(Request { work, reply }).is_err() {
@@ -382,13 +418,6 @@ async fn share(
     headers: HeaderMap,
     body: std::result::Result<Json<ShareRequest>, JsonRejection>,
 ) -> Response {
-    if !authenticated(&app, &headers) {
-        return error(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized",
-            "A valid local API token is required.",
-        );
-    }
     let Ok(Json(request)) = body else {
         return error(
             StatusCode::BAD_REQUEST,
@@ -436,18 +465,7 @@ async fn share(
     submit(app, Work::Share(Box::new(request), operation)).await
 }
 
-async fn revoke(
-    AxumState(app): AxumState<App>,
-    headers: HeaderMap,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
-    if !authenticated(&app, &headers) {
-        return error(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized",
-            "A valid local API token is required.",
-        );
-    }
+async fn revoke(AxumState(app): AxumState<App>, AxumPath(id): AxumPath<String>) -> Response {
     if !valid_share_id(&id) {
         return error(
             StatusCode::BAD_REQUEST,
@@ -459,14 +477,35 @@ async fn revoke(
 }
 
 fn router(app: App) -> Router {
+    let capacity = Arc::new(Semaphore::new(8));
     Router::new()
+        .route("/api/v1/share", post(share))
+        .route("/api/v1/revoke/{share_id}", post(revoke))
+        .layer(DefaultBodyLimit::max(wire::MAX_PLAINTEXT_BYTES))
+        .layer(middleware::from_fn(
+            move |request: HttpRequest, next: Next| {
+                let slots = capacity.clone();
+                async move {
+                    let Ok(_slot) = slots.try_acquire() else {
+                        return error(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "busy",
+                            "Publisher is busy; retry later.",
+                        );
+                    };
+                    tokio::time::timeout(Duration::from_secs(95), next.run(request))
+                        .await
+                        .unwrap_or_else(|_| {
+                            error(StatusCode::GATEWAY_TIMEOUT, "pending", "Request timed out.")
+                        })
+                }
+            },
+        ))
+        .layer(middleware::from_fn_with_state(app.clone(), require_auth))
         .route(
             "/health",
             get(|| async { Json(json!({"status":"ok","version":env!("CARGO_PKG_VERSION")})) }),
         )
-        .route("/api/v1/share", post(share))
-        .route("/api/v1/revoke/{share_id}", post(revoke))
-        .layer(DefaultBodyLimit::max(wire::MAX_PLAINTEXT_BYTES))
         .with_state(app)
 }
 
