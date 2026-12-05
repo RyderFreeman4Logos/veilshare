@@ -12,6 +12,8 @@ import logging
 import math
 import re
 import socket
+from html import unescape
+from html.parser import HTMLParser
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 from open_webui.models.chats import Chats
@@ -23,6 +25,12 @@ MAX_REQUEST_BYTES = 16 * 1024 * 1024
 MAX_RESPONSE_BYTES = 16 * 1024
 MAX_SAFE_INTEGER = (1 << 53) - 1
 LOGGER = logging.getLogger("veilshare.action")
+LEGACY_TOOL_MARKUP = re.compile(
+    r"<\s*details\b[^<]*?\btype\s*=\s*(?:['\"]\s*)?tool_calls\b", re.IGNORECASE
+)
+LEGACY_TOOL_ERROR = (
+    "A saved tool call could not be converted safely. This conversation was not shared."
+)
 PRIVATE_KEYS = {
     "access_token",
     "api_key",
@@ -99,6 +107,8 @@ def safe_tool_value(value, depth=0):
     if depth > 16:
         raise ShareError("Tool metadata exceeds the archive nesting limit.")
     if isinstance(value, str):
+        if LEGACY_TOOL_MARKUP.search(unescape(value)):
+            raise ShareError(LEGACY_TOOL_ERROR)
         if value.startswith("data:") and ";base64," in value:
             return None
         if depth == 0 and value.lstrip().startswith(("{", "[")):
@@ -126,6 +136,141 @@ def safe_tool_value(value, depth=0):
     if type(value) is float and not math.isfinite(value):
         raise ShareError("Tool metadata contains a non-finite number.")
     return value
+
+
+def legacy_json(value):
+    try:
+        return json.loads(value) if value else None
+    except (ValueError, RecursionError):
+        raise ShareError(LEGACY_TOOL_ERROR) from None
+
+
+def legacy_tool_value(value):
+    # These serializers may encode an existing JSON object as a JSON string.
+    if isinstance(value, str) and value.lstrip().startswith(("{", "[")):
+        value = legacy_json(value)
+    return safe_tool_value(value)
+
+
+def legacy_calls(attrs):
+    if attrs.get("done") == "false":
+        raise ShareError("Wait until the selected conversation has finished.")
+    status = "completed" if attrs.get("done") == "true" else None
+    if "content" in attrs or "results" in attrs:
+        calls, results = (
+            legacy_json(attrs.get("content")),
+            legacy_json(attrs.get("results")),
+        )
+        if (
+            not isinstance(calls, list)
+            or not calls
+            or (results is not None and not isinstance(results, list))
+        ):
+            raise ShareError(LEGACY_TOOL_ERROR)
+        outputs = {}
+        for result in results or []:
+            result = record(result)
+            call_id = identifier(result.get("tool_call_id"))
+            if not call_id or call_id in outputs:
+                raise ShareError(LEGACY_TOOL_ERROR)
+            outputs[call_id] = result.get("content")
+        grouped = []
+        for call in calls:
+            call = record(call)
+            call_id = identifier(call.get("id"))
+            function = record(call.get("function"))
+            name = identifier(function.get("name"))
+            if not call_id or not name:
+                raise ShareError(LEGACY_TOOL_ERROR)
+            grouped.append(
+                {
+                    "id": call_id,
+                    "name": name,
+                    "arguments": legacy_tool_value(function.get("arguments")),
+                    "result": legacy_tool_value(outputs.pop(call_id, None)),
+                    "status": status,
+                }
+            )
+        if outputs:
+            raise ShareError(LEGACY_TOOL_ERROR)
+        return grouped
+    name = identifier(attrs.get("name"))
+    if not name:
+        raise ShareError(LEGACY_TOOL_ERROR)
+    return [
+        {
+            "id": identifier(attrs.get("id")),
+            "name": name,
+            "arguments": legacy_tool_value(legacy_json(attrs.get("arguments"))),
+            "result": legacy_tool_value(legacy_json(attrs.get("result"))),
+            "status": status,
+        }
+    ]
+
+
+class LegacyToolMarkup(HTMLParser):
+    """Use parsed tag boundaries to remove tools without rewriting surrounding Markdown."""
+
+    def __init__(self, source):
+        super().__init__(convert_charrefs=False)
+        self.line_offsets = [0, *(match.end() for match in re.finditer("\n", source))]
+        self.source = source
+        self.start = None
+        self.spans = []
+        self.calls = []
+
+    def source_offset(self):
+        line, column = self.getpos()
+        return self.line_offsets[line - 1] + column
+
+    def handle_starttag(self, tag, attrs):
+        if tag != "details":
+            return
+        if self.start is not None:
+            raise ShareError(LEGACY_TOOL_ERROR)
+        if any(
+            key == "type" and (value or "").strip().lower() == "tool_calls"
+            for key, value in attrs
+        ):
+            values = dict(attrs)
+            if len(values) != len(attrs):
+                raise ShareError(LEGACY_TOOL_ERROR)
+            self.start = self.source_offset()
+            self.calls.extend(legacy_calls(values))
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        if tag == "details" and self.start is not None:
+            self.finish(self.source_offset() + len(self.get_starttag_text()))
+
+    def handle_endtag(self, tag):
+        if tag == "details" and self.start is not None:
+            self.finish(self.source.index(">", self.source_offset()) + 1)
+
+    def finish(self, end):
+        self.spans.append((self.start, end))
+        self.start = None
+
+    def extract(self):
+        self.feed(self.source)
+        self.close()
+        parts = []
+        last_end = 0
+        for start, end in self.spans:
+            parts.append(self.source[last_end:start])
+            last_end = end
+        parts.append(self.source[last_end:])
+        clean = "".join(parts)
+        # HTMLParser can skip malformed, commented, or literal raw-text markup.
+        if self.start is not None or LEGACY_TOOL_MARKUP.search(unescape(clean)):
+            raise ShareError(LEGACY_TOOL_ERROR)
+        return clean, self.calls
+
+
+def remove_legacy_tools(value):
+    if not value or "<details" not in unescape(value).lower():
+        return value, []
+    return LegacyToolMarkup(value).extract()
 
 
 def reasoning_entries(message, output):
@@ -288,20 +433,31 @@ def export_message(message, parent, expose_system_prompt):
     ):
         raise ShareError("Wait until the selected conversation has finished.")
 
-    raw = text(message.get("content"))
+    raw, legacy_raw = remove_legacy_tools(text(message.get("content")))
     rendered = "".join(
         part_text(item.get("content"))
         for item in output
         if item.get("type") == "message"
     )
+    rendered, legacy_rendered = remove_legacy_tools(rendered)
     base["content"] = rendered or raw or ""
     base["model"] = identifier(message.get("selectedModelId") or message.get("model"))
     base["timestamp"] = nonnegative_int(message.get("timestamp"))
-    source_raw = text(message.get("raw_content")) or raw
+    source_raw, legacy_source_raw = remove_legacy_tools(
+        text(message.get("raw_content"))
+    )
+    source_raw = source_raw or raw
     if source_raw and source_raw != base["content"]:
         base["raw_content"] = source_raw
     base["reasoning"] = reasoning_entries(message, output)
     base["tool_calls"] = tool_calls(message, output)
+    tool_ids = {call["id"] for call in base["tool_calls"] if call["id"]}
+    for call in legacy_rendered + legacy_raw + legacy_source_raw:
+        if call["id"] in tool_ids or call in base["tool_calls"]:
+            continue
+        base["tool_calls"].append(call)
+        if call["id"]:
+            tool_ids.add(call["id"])
     base["sources"] = sources(message)
     base["attachments_meta"] = attachments(message)
     base["usage"] = usage(message)

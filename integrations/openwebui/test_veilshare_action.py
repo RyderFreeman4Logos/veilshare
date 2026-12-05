@@ -6,6 +6,7 @@ import tempfile
 import threading
 import types
 import unittest
+from html import escape
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -157,6 +158,25 @@ def receipt():
     }
 
 
+def legacy_attribute(value):
+    return escape(json.dumps(value), quote=True)
+
+
+def legacy_single_call():
+    arguments = legacy_attribute(
+        json.dumps({"question": "details", "Authorization": "synthetic-hidden-auth"})
+    )
+    result = legacy_attribute(
+        json.dumps(
+            {"answer": 4, "nested": {"cookie": "synthetic-hidden-cookie", "keep": True}}
+        )
+    )
+    return (
+        f'<details type="tool_calls" done="true" id="one" name="research" arguments="{arguments}" result="{result}">'
+        "<summary>Tool Executed</summary>\n</details>"
+    )
+
+
 class SnapshotTests(unittest.TestCase):
     def test_exact_selected_branch_and_structured_whitelist(self):
         snapshot = action.snapshot(fixture(), "answer", False)
@@ -219,6 +239,101 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(snapshot["system_prompt"], "explicit opt-in")
         self.assertEqual(snapshot["ordered_messages"][0]["content"], "stored prompt")
         self.assertIsNone(snapshot["clone_source_chat_id"])
+
+    def test_legacy_visible_raw_and_rendered_representations_are_normalized(self):
+        markup = legacy_single_call()
+        reasoning = '<details type="reasoning"><summary>Thought</summary>Stored reasoning</details>'
+        for mode in ("legacy", "structured"):
+            with self.subTest(mode=mode):
+                chat = fixture()
+                row = chat.chat["history"]["messages"]["answer"]
+                row["content"] = f"Visible prose\n{markup}\n{reasoning}"
+                row["raw_content"] = f"Raw prose\n{markup}\n{reasoning}"
+                if mode == "legacy":
+                    del row["output"]
+                else:
+                    row["output"][-1]["content"][0]["text"] += f"\n{markup}"
+                snapshot = action.snapshot(chat, "answer", False)
+                answer = snapshot["ordered_messages"][-1]
+                self.assertNotIn("synthetic-hidden", json.dumps(snapshot))
+                self.assertNotIn('type="tool_calls"', answer["content"])
+                self.assertNotIn("tool_calls", answer["raw_content"])
+                self.assertIn("Stored reasoning", answer["raw_content"])
+                self.assertEqual(len(answer["tool_calls"]), 1)
+                self.assertEqual(
+                    answer["tool_calls"][0]["arguments"], {"question": "details"}
+                )
+                if mode == "legacy":
+                    self.assertIn("Visible prose", answer["content"])
+                    self.assertIn("Stored reasoning", answer["content"])
+                    self.assertEqual(
+                        answer["tool_calls"][0]["result"],
+                        {"answer": 4, "nested": {"keep": True}},
+                    )
+                else:
+                    self.assertIn("final answer", answer["content"])
+                    self.assertEqual(answer["tool_calls"][0]["result"], {"answer": 3})
+
+    def test_grouped_and_self_closing_legacy_markup(self):
+        chat = fixture()
+        row = chat.chat["history"]["messages"]["answer"]
+        calls = legacy_attribute(
+            [
+                {
+                    "id": "grouped",
+                    "function": {
+                        "name": "research",
+                        "arguments": json.dumps(
+                            {"question": "grouped", "api_key": "synthetic-hidden-api"}
+                        ),
+                    },
+                }
+            ]
+        )
+        results = legacy_attribute(
+            [
+                {
+                    "tool_call_id": "grouped",
+                    "content": json.dumps(
+                        {
+                            "answer": "grouped",
+                            "password": "synthetic-hidden-password",
+                        }
+                    ),
+                }
+            ]
+        )
+        row["content"] = (
+            f'<details type="tool_calls" done="true" content="{calls}" results="{results}">'
+            "<summary>Tool Executed</summary>\n> research: synthetic-hidden-duplicate\n</details>\n"
+            + legacy_single_call().split("><summary>", 1)[0]
+            + "/>"
+            + "\nThe final prose."
+        )
+        del row["output"]
+        answer = action.snapshot(chat, "answer", False)["ordered_messages"][-1]
+        self.assertEqual(answer["content"].strip(), "The final prose.")
+        self.assertNotIn("synthetic-hidden", json.dumps(answer))
+        self.assertEqual(
+            [call["id"] for call in answer["tool_calls"]], ["grouped", "one"]
+        )
+        self.assertEqual(answer["tool_calls"][0]["result"], {"answer": "grouped"})
+
+    def test_unknown_legacy_shapes_fail_closed_with_safe_error(self):
+        for markup in (
+            '<details type="tool_calls" name="research" arguments="synthetic-hidden-malformed"></details>',
+            '<details type="tool_calls" name="research" arguments="{}">',
+            '<details type="tool_calls" type="reasoning" name="research"></details>',
+            '<!-- <details type="tool_calls" name="research" arguments="synthetic-hidden-comment"></details> -->',
+            '&lt;details type="tool&#95;calls" name="research" arguments="synthetic-hidden-escaped"&gt;',
+        ):
+            chat = fixture()
+            chat.chat["history"]["messages"]["answer"]["raw_content"] = markup
+            with (
+                self.subTest(markup=markup),
+                self.assertRaisesRegex(action.ShareError, "converted safely"),
+            ):
+                action.snapshot(chat, "answer", False)
 
     def test_unfinished_corrupt_or_empty_selected_branch_is_rejected(self):
         for mutate in (
