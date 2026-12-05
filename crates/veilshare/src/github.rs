@@ -63,7 +63,8 @@ struct Commit {
 }
 
 #[derive(Deserialize)]
-struct Tree {
+pub struct Tree {
+    sha: String,
     truncated: bool,
     tree: Vec<TreeEntry>,
 }
@@ -74,6 +75,37 @@ struct TreeEntry {
     #[serde(rename = "type")]
     kind: String,
     mode: String,
+    sha: String,
+    size: Option<usize>,
+}
+
+impl Tree {
+    fn entry(&self, path: &str) -> Result<Option<&TreeEntry>> {
+        check_path(path)?;
+        for (index, _) in path.match_indices('/') {
+            if let Some(parent) = self.find(&path[..index]) {
+                ensure!(
+                    parent.kind == "tree" && parent.mode == "040000",
+                    "archive path crosses a non-directory"
+                );
+            }
+        }
+        let entry = self.find(path);
+        if let Some(entry) = entry {
+            ensure!(
+                entry.kind == "blob" && matches!(entry.mode.as_str(), "100644" | "100755"),
+                "archive path is not a regular file"
+            );
+        }
+        Ok(entry)
+    }
+
+    fn find(&self, path: &str) -> Option<&TreeEntry> {
+        self.tree
+            .binary_search_by(|entry| entry.path.as_str().cmp(path))
+            .ok()
+            .map(|index| &self.tree[index])
+    }
 }
 
 #[derive(Serialize)]
@@ -271,7 +303,7 @@ impl Github {
 
     pub async fn verify_expected_files(
         &self,
-        head: &str,
+        tree: &Tree,
         expected: &ExpectedFiles,
         installed_writes: Option<&Files>,
     ) -> Result<()> {
@@ -280,7 +312,7 @@ impl Github {
                 continue;
             }
             let old = self
-                .file(head, path, veilshare_core::wire::MAX_BLOB_BYTES)
+                .file(tree, path, veilshare_core::wire::MAX_BLOB_BYTES)
                 .await?;
             ensure!(
                 &old.as_deref().map(digest) == expected,
@@ -352,22 +384,24 @@ impl Github {
             .context("GitHub did not create the requested branch")
     }
 
-    pub async fn file(&self, head: &str, path: &str, cap: usize) -> Result<Option<Vec<u8>>> {
-        check_path(path)?;
-        let mut url = self.url(std::iter::once("contents").chain(path.split('/')))?;
-        url.query_pairs_mut().append_pair("ref", head);
+    pub async fn file(&self, tree: &Tree, path: &str, cap: usize) -> Result<Option<Vec<u8>>> {
+        let Some(entry) = tree.entry(path)? else {
+            return Ok(None);
+        };
+        let size = entry.size.context("missing Git blob size")?;
+        ensure!(size <= cap, "response exceeds size limit");
+        let oid = checked_oid(entry.sha.clone())?;
+        // The Contents API can return stale bytes for a pinned SHA-256 commit.
+        let url = self.url(["git", "blobs", &oid])?;
         let response = self
             .request(Method::GET, url, "application/vnd.github.raw+json", None)
             .await?;
-        if response.status() == StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        limited_body(safe_response(response, "read Git file").await?, cap)
-            .await
-            .map(Some)
+        let bytes = limited_body(safe_response(response, "read Git blob").await?, size).await?;
+        ensure!(bytes.len() == size, "Git blob size differs from the tree");
+        Ok(Some(bytes))
     }
 
-    pub async fn files(&self, head: &str) -> Result<Vec<String>> {
+    pub async fn tree(&self, head: &str) -> Result<Tree> {
         let commit: Commit = self
             .json(Method::GET, &["git", "commits", head], None)
             .await?;
@@ -377,26 +411,24 @@ impl Github {
         let response = self
             .request(Method::GET, url, "application/vnd.github+json", None)
             .await?;
-        let tree: Tree = serde_json::from_slice(
+        let mut snapshot: Tree = serde_json::from_slice(
             &limited_body(
                 safe_response(response, "read deployment tree").await?,
                 16 * 1024 * 1024,
             )
             .await?,
         )?;
-        ensure!(!tree.truncated, "deployment tree is too large");
-        tree.tree
-            .into_iter()
-            .filter(|item| item.kind != "tree")
-            .map(|entry| {
-                ensure!(
-                    entry.kind == "blob" && entry.mode == "100644",
-                    "deployment tree contains a non-regular file"
-                );
-                check_path(&entry.path)?;
-                Ok(entry.path)
-            })
-            .collect()
+        ensure!(snapshot.sha == tree, "unexpected Git tree object");
+        ensure!(!snapshot.truncated, "deployment tree is too large");
+        snapshot.tree.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        ensure!(
+            snapshot
+                .tree
+                .windows(2)
+                .all(|pair| pair[0].path != pair[1].path),
+            "deployment tree contains duplicate paths"
+        );
+        Ok(snapshot)
     }
 
     #[cfg(test)]
@@ -409,14 +441,12 @@ impl Github {
         })
     }
 
-    pub async fn prepare(&self, parent: &str, files: &Files) -> Result<Attempt> {
-        let commit: Commit = self
-            .json(Method::GET, &["git", "commits", parent], None)
-            .await?;
-        let base_tree = checked_oid(commit.tree.sha)?;
+    pub async fn prepare(&self, parent: &str, base: &Tree, files: &Files) -> Result<Attempt> {
+        for path in files.keys() {
+            base.entry(path)?;
+        }
         let mut tree = Vec::new();
         for (path, data) in files {
-            check_path(path)?;
             let sha = match data {
                 Some(data) => {
                     let object: Object = self
@@ -441,7 +471,7 @@ impl Github {
             .json(
                 Method::POST,
                 &["git", "trees"],
-                Some(json!({"base_tree":base_tree, "tree":tree})),
+                Some(json!({"base_tree":base.sha, "tree":tree})),
             )
             .await?;
         let new_tree = checked_oid(new_tree.sha)?;
@@ -490,14 +520,14 @@ impl Github {
 
     pub async fn check_baseline(
         &self,
-        head: &str,
+        tree: &Tree,
         envelope: &str,
         feed: &Option<String>,
     ) -> Result<()> {
-        let remote_envelope = self.file(head, ENVELOPE, 65536).await?;
+        let remote_envelope = self.file(tree, ENVELOPE, 65536).await?;
         let remote_feed = self
             .file(
-                head,
+                tree,
                 veilshare_core::wire::FEED_PATH,
                 veilshare_core::wire::MAX_BLOB_BYTES,
             )
@@ -514,17 +544,25 @@ impl Github {
                 remote_envelope.is_none() && observed_feed.is_none(),
                 "deployment already contains vault data"
             );
-            let files = self.files(head).await?;
-            let marked = files.iter().any(|path| path == VIEWER_MARKER);
-            ensure!(
-                files.iter().all(|path| path == ".nojekyll"
-                    || (marked
-                        && (matches!(path.as_str(), VIEWER_MARKER | "README.md" | "index.html")
-                            || path.starts_with("assets/")))),
-                "initialization would overwrite unrelated repository content"
-            );
+            let marked = tree.entry(VIEWER_MARKER)?.is_some();
+            for entry in tree.tree.iter().filter(|entry| entry.kind != "tree") {
+                tree.entry(&entry.path)?;
+                ensure!(
+                    entry.mode == "100644",
+                    "deployment tree contains a non-regular file"
+                );
+                ensure!(
+                    entry.path == ".nojekyll"
+                        || (marked
+                            && (matches!(
+                                entry.path.as_str(),
+                                VIEWER_MARKER | "README.md" | "index.html"
+                            ) || entry.path.starts_with("assets/"))),
+                    "initialization would overwrite unrelated repository content"
+                );
+            }
             if marked {
-                let marker = self.file(head, VIEWER_MARKER, 1024).await?;
+                let marker = self.file(tree, VIEWER_MARKER, 1024).await?;
                 ensure!(
                     marker
                         .as_deref()
@@ -536,12 +574,12 @@ impl Github {
         Ok(())
     }
 
-    pub async fn check_files(&self, head: &str, files: &Files) -> Result<()> {
+    pub async fn check_files(&self, tree: &Tree, files: &Files) -> Result<()> {
         for (path, bytes) in files {
             let limit = bytes
                 .as_ref()
                 .map_or(veilshare_core::wire::MAX_BLOB_BYTES, Vec::len);
-            let observed = self.file(head, path, limit).await?;
+            let observed = self.file(tree, path, limit).await?;
             ensure!(
                 &observed == bytes,
                 "remote archive content changed during recovery"
@@ -638,6 +676,25 @@ fn git_object_ids_support_sha1_and_sha256() {
         assert!(checked_oid("a".repeat(length - 1)).is_err());
         assert!(checked_oid(format!("{}?", "a".repeat(length - 1))).is_err());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn archive_paths_reject_symlinks_and_file_ancestors() -> Result<()> {
+    let tree: Tree = serde_json::from_value(json!({
+        "sha": "a".repeat(40), "truncated": false, "tree": [
+            {"path": "data", "type": "tree", "mode": "040000", "sha": "b".repeat(40)},
+            {"path": "data/feed.json.enc", "type": "blob", "mode": "100644",
+                "sha": "c".repeat(40), "size": 11},
+            {"path": "data/sessions", "type": "blob", "mode": "120000",
+                "sha": "d".repeat(40), "size": 11}
+        ]
+    }))?;
+    assert!(tree.entry("data/feed.json.enc")?.is_some());
+    assert!(tree.entry("data/missing")?.is_none());
+    assert!(tree.entry("data/sessions").is_err());
+    assert!(tree.entry("data/sessions/new.enc").is_err());
+    Ok(())
 }
 
 fn check_path(path: &str) -> Result<()> {
