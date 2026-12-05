@@ -27,7 +27,9 @@ use veilshare_core::{
 use zeroize::Zeroizing;
 
 use crate::{
-    config::{base_url, check_dir, exclusive_lock, private_dir, private_write, read_private},
+    config::{
+        base_url, check_dir, exclusive_lock, private_dir, private_write, read_private, shared_lock,
+    },
     github::{ENVELOPE, archive_client, digest, limited_body},
 };
 
@@ -445,18 +447,31 @@ fn matches_local(directory: &Path, file: &ArchiveFile, sha256: &str) -> bool {
         .is_ok_and(|bytes| digest(&bytes) == sha256)
 }
 
+fn checked_manifest(directory: &Path, state: &State) -> Result<FeedManifest> {
+    let bytes = read_private(&directory.join(MANIFEST), MAX_PLAINTEXT_BYTES)?;
+    ensure!(
+        digest(&bytes) == state.manifest_sha256,
+        "local feed checksum mismatch"
+    );
+    let manifest: FeedManifest = serde_json::from_slice(&bytes)?;
+    manifest.validate()?;
+    Ok(manifest)
+}
+
+pub fn viewer_manifest(directory: &Path) -> Result<(File, FeedManifest)> {
+    let lock = shared_lock(directory)?;
+    ensure!(
+        !present(&directory.join(PENDING))?,
+        "archive sync needs recovery"
+    );
+    let bytes = read_private(&directory.join(STATE), MAX_STATE_BYTES)?;
+    let state: State = serde_json::from_slice(&bytes)?;
+    ensure!(state.version == 1, "unsupported local archive version");
+    Ok((lock, checked_manifest(directory, &state)?))
+}
+
 fn local_complete(directory: &Path, state: &State, format: OutputFormat, prune: bool) -> bool {
-    let manifest = || -> Result<FeedManifest> {
-        let bytes = read_private(&directory.join(MANIFEST), MAX_PLAINTEXT_BYTES)?;
-        ensure!(
-            digest(&bytes) == state.manifest_sha256,
-            "local feed checksum mismatch"
-        );
-        let manifest: FeedManifest = serde_json::from_slice(&bytes)?;
-        manifest.validate()?;
-        Ok(manifest)
-    };
-    let Ok(manifest) = manifest() else {
+    let Ok(manifest) = checked_manifest(directory, state) else {
         return false;
     };
     let active_count = state

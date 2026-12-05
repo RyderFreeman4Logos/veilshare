@@ -3,6 +3,8 @@ mod config;
 mod daemon;
 mod db;
 mod github;
+mod local_viewer;
+mod sync;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
@@ -45,6 +47,13 @@ enum Command {
     },
     UpgradeWeb,
     InstallService,
+    Sync(sync::SyncArgs),
+    LocalViewer {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+    },
 }
 
 #[derive(Args)]
@@ -333,8 +342,13 @@ fn install_service() -> Result<()> {
 }
 
 async fn run(arguments: Cli) -> Result<()> {
+    let command = match arguments.command {
+        Command::Sync(args) => return sync::run(args).await,
+        Command::LocalViewer { out, port } => return local_viewer::run(out, port).await,
+        command => command,
+    };
     let paths = Paths::discover()?;
-    match arguments.command {
+    match command {
         Command::Init(args) => return init(&paths, args).await,
         Command::InstallService => return install_service(),
         _ => (),
@@ -342,7 +356,7 @@ async fn run(arguments: Cli) -> Result<()> {
     let config = paths.load()?;
     let _lock = exclusive_lock(&paths.state)?;
     let db = Db::open(&paths.state.join("state.db"), false)?;
-    if matches!(arguments.command, Command::Inspect) {
+    if matches!(command, Command::Inspect) {
         let state = db.state()?.context("missing vault state")?;
         let count = db.nonce_count()?;
         println!(
@@ -358,7 +372,7 @@ async fn run(arguments: Cli) -> Result<()> {
         return Ok(());
     }
     let mut publisher = publisher(&paths, config, db)?;
-    match arguments.command {
+    match command {
         Command::Serve => daemon::serve(publisher, paths.secret("api-token")?).await?,
         Command::Unpublish { share_id } => println!(
             "Removed from current archive: {}",
