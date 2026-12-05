@@ -20,7 +20,7 @@ const ui = {
   search: get<HTMLInputElement>('search'), sort: get<HTMLSelectElement>('sort'),
   sessions: get('sessions'), listStatus: get('list-status'), conversation: get('conversation'),
   title: get('conversation-title'), meta: get('conversation-meta'), messages: get('messages'),
-  fork: get<HTMLButtonElement>('fork'), exports: get('exports'),
+  fork: get<HTMLButtonElement>('fork'), copyLink: get<HTMLButtonElement>('copy-link'), exports: get('exports'),
   hideKey: get<HTMLButtonElement>('hide-key'), theme: get<HTMLButtonElement>('theme'),
 };
 
@@ -29,6 +29,7 @@ const shortDate = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' });
 const pool = makePool(Number(import.meta.env.VITE_VEILSHARE_CONCURRENCY));
 let vaultKey: CryptoKey | undefined;
 let keyFingerprint: string | undefined;
+let visibleKey: string | undefined;
 let feed: FeedManifest | undefined;
 let snapshot: SessionSnapshot | undefined;
 let selected: string | undefined;
@@ -61,6 +62,7 @@ function clearConversation() {
   ui.meta.textContent = '';
   ui.messages.replaceChildren();
   ui.fork.hidden = true;
+  ui.copyLink.hidden = true;
   ui.exports.hidden = true;
 }
 
@@ -69,6 +71,7 @@ function resetVault() {
   sessionRequest?.abort();
   vaultKey = undefined;
   keyFingerprint = undefined;
+  visibleKey = undefined;
   feed = undefined;
   selected = undefined;
   clearConversation();
@@ -166,6 +169,7 @@ async function select(id?: string, focus = false) {
     ui.messages.append(sessionNodes(value));
     const parentId = value.forked_from;
     ui.fork.hidden = !parentId || !archive.sessions.some((item) => item.share_id === parentId);
+    ui.copyLink.hidden = !visibleKey;
     ui.exports.hidden = false;
     status('');
     if (focus) ui.title.focus();
@@ -200,7 +204,8 @@ async function unlock(identity: string, shareId?: string, digest?: string) {
     feed = archive;
     ui.unlock.hidden = true;
     ui.archive.hidden = false;
-    ui.hideKey.hidden = !parseFragment(location.hash).key;
+    visibleKey = parseFragment(location.hash).key === identity ? identity : undefined;
+    ui.hideKey.hidden = !visibleKey;
     await select(shareId);
   } catch (error) {
     if (!request.signal.aborted) showError(error);
@@ -225,7 +230,8 @@ async function followLink() {
       }
     }
     if (vaultKey) {
-      ui.hideKey.hidden = !route.key;
+      visibleKey = route.key;
+      ui.hideKey.hidden = !visibleKey;
       await select(route.shareId);
     } else {
       vaultRequest?.abort();
@@ -292,8 +298,24 @@ ui.fork.addEventListener('click', () => {
 
 ui.hideKey.addEventListener('click', () => {
   writeRoute({ shareId: selected ?? parseFragment(location.hash).shareId }, true);
+  visibleKey = undefined;
   ui.hideKey.hidden = true;
+  ui.copyLink.hidden = true;
   status('Key hidden from this URL. Earlier links may remain in your browser history or clipboard.');
+});
+
+ui.copyLink.addEventListener('click', async () => {
+  if (!snapshot || !visibleKey) return;
+  try {
+    const { key } = parseFragment(location.hash);
+    if (key !== visibleKey) return;
+    const url = new URL(location.pathname, location.origin);
+    url.hash = new URLSearchParams({ s: snapshot.share_id, key }).toString();
+    await navigator.clipboard.writeText(url.href);
+    status('Link copied.');
+  } catch {
+    status('Could not copy the link. You can copy it from the address bar.', true);
+  }
 });
 
 ui.theme.addEventListener('click', () => {

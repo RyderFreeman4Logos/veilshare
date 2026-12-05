@@ -721,8 +721,95 @@ class Action:
         task.add_done_callback(self.dialogs.discard)
 
 
+LINK_DIALOG = r"""
+const dialog = document.createElement('dialog');
+if (typeof dialog.showModal !== 'function') return false;
+dialog.id = 'veilshare-link-dialog';
+dialog.setAttribute('aria-label', 'VeilShare link');
+dialog.style.cssText = 'box-sizing:border-box;width:min(92vw,30rem);padding:1rem;border:1px solid GrayText;border-radius:0.8rem;background:Canvas;color:CanvasText;color-scheme:light dark';
+const message = document.createElement('p');
+message.textContent = 'This link unlocks the entire vault. Share it only with intended readers.';
+const field = document.createElement('input');
+field.type = 'text';
+field.readOnly = true;
+field.value = link;
+field.setAttribute('aria-label', 'VeilShare link');
+field.style.cssText = 'box-sizing:border-box;display:block;width:100%;margin-block:0.7rem;padding:0.5rem;font-size:1rem;border:1px solid GrayText;border-radius:0.4rem';
+const copy = document.createElement('button');
+copy.type = 'button';
+copy.textContent = 'Copy link';
+copy.autofocus = true;
+const close = document.createElement('button');
+close.type = 'button';
+close.textContent = 'Close';
+for (const button of [copy, close]) {
+  button.style.cssText = 'min-height:44px;padding:0.4rem 0.9rem;margin-inline-end:0.5rem;border:1px solid GrayText;border-radius:0.4rem';
+}
+const status = document.createElement('p');
+status.setAttribute('role', 'status');
+copy.addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText(link);
+  } catch {
+    field.focus();
+    field.select();
+    field.setSelectionRange(0, field.value.length);
+    if (!document.execCommand?.('copy')) {
+      status.textContent = 'Use Copy in the selection menu.';
+      return;
+    }
+  }
+  status.textContent = 'Link copied.';
+});
+close.addEventListener('click', () => dialog.close());
+dialog.addEventListener('close', () => dialog.remove(), {once: true});
+dialog.append(message, field, copy, close, status);
+document.getElementById(dialog.id)?.remove();
+document.body.append(dialog);
+try {
+  dialog.showModal();
+  return true;
+} catch {
+  dialog.remove();
+  return false;
+}
+"""
+
+
 async def deliver_link(caller, emitter, session, receipt):
     outcome, revision, count, link = receipt
+    try:
+        shown = await asyncio.wait_for(
+            caller(
+                {
+                    "type": "execute",
+                    "data": {
+                        "code": "const link = " + json.dumps(link) + ";\n" + LINK_DIALOG,
+                        "session_id": session,
+                    },
+                }
+            ),
+            timeout=8,
+        )
+    except Exception:  # noqa: BLE001 - Socket.IO errors may carry the link.
+        shown = False
+    if shown is not True:
+        shown = await show_link_input(caller, session, link)
+    if shown:
+        await notify(
+            emitter,
+            "success",
+            f"VeilShare {outcome}, revision {revision}, {count} messages.",
+        )
+    else:
+        await notify(
+            emitter,
+            "warning",
+            "The snapshot was published. Share it again to recover its link.",
+        )
+
+
+async def show_link_input(caller, session, link):
     try:
         acknowledged = await asyncio.wait_for(
             caller(
@@ -739,16 +826,5 @@ async def deliver_link(caller, emitter, session, receipt):
             timeout=90,
         )
     except Exception:  # noqa: BLE001 - Socket.IO errors may carry the link.
-        acknowledged = {"error": True}
-    if isinstance(acknowledged, dict) and "error" in acknowledged:
-        await notify(
-            emitter,
-            "warning",
-            "The snapshot was published. Share it again to recover its link.",
-        )
-    else:
-        await notify(
-            emitter,
-            "success",
-            f"VeilShare {outcome}, revision {revision}, {count} messages.",
-        )
+        return False
+    return not (isinstance(acknowledged, dict) and "error" in acknowledged)

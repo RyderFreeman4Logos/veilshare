@@ -168,7 +168,7 @@ function url(fragment = '') {
   return origin + prefix + fragment;
 }
 
-test('opens a real hybrid age vault and renders a nested deep link without sending secrets', async ({ page }) => {
+test('opens a real hybrid age vault and renders a nested deep link without sending secrets', async ({ page, context }) => {
   const start = accesses.length;
   const outside: string[] = [];
   const dialog: string[] = [];
@@ -184,6 +184,26 @@ test('opens a real hybrid age vault and renders a nested deep link without sendi
   await expect(page.locator('#messages .katex')).toHaveCount(2);
   await expect(page.locator('#messages .hljs-keyword')).toHaveText('const');
   await expect(page.locator('#messages img, #messages a, #messages script, #messages svg, #messages iframe, #messages form, #messages [id]')).toHaveCount(0);
+  const assistant = page.locator('#messages .assistant');
+  expect(await assistant.locator(':scope > :is(.fold, .message-body)').evaluateAll((nodes) =>
+    nodes.slice(0, 3).map((node) => node.querySelector('summary')?.textContent ?? node.className),
+  )).toEqual(['Structured reasoning', 'Synthetic tool · done', 'message-body']);
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  const copyLink = page.getByRole('button', { name: 'Copy link', exact: true });
+  await page.evaluate(() => navigator.clipboard.writeText('fixture clipboard'));
+  const initialUrl = page.url();
+  await page.evaluate((url) => history.replaceState(null, '', url), url('#s=' + childId + '&key=' + anotherIdentity));
+  await copyLink.click();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('fixture clipboard');
+  await page.evaluate((url) => history.replaceState(null, '', url), initialUrl);
+  await copyLink.click();
+  await expect(page.locator('#status')).toHaveText('Link copied.');
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(url('#s=' + childId + '&key=' + identity));
+  await page.getByRole('button', { name: 'Copy as Markdown' }).click();
+  await expect(page.locator('#status')).toHaveText('Markdown copied.');
+  const markdown = await page.evaluate(() => navigator.clipboard.readText());
+  expect(markdown.indexOf('### Tool · Synthetic tool')).toBeGreaterThan(markdown.indexOf('### Structured reasoning'));
+  expect(markdown.indexOf('safe answer')).toBeGreaterThan(markdown.indexOf('### Tool · Synthetic tool'));
   await page.getByText('Structured reasoning', { exact: true }).click();
   await expect(page.getByText('<script>Reasoning fixture</script>', { exact: true })).toBeVisible();
   await page.getByText('Synthetic tool · done', { exact: true }).click();
@@ -196,6 +216,7 @@ test('opens a real hybrid age vault and renders a nested deep link without sendi
   await page.getByRole('button', { name: 'View parent' }).click();
   await expect(page.locator('#messages')).toContainText('Original response');
   await page.getByRole('button', { name: 'Hide key in URL' }).click();
+  await expect(page.getByRole('button', { name: 'Copy link', exact: true })).toBeHidden();
   expect(new URL(page.url()).hash).toBe('#s=' + parentId);
   await expect(page.locator('#status')).toContainText('history or clipboard');
   await page.getByLabel('Search by title or model').fill('forked');
@@ -378,4 +399,27 @@ test('opens a native-valid snapshot with many compact tool-result values', async
   await page.route(url(entry.blob_path), (route) => route.fulfill({ body: sealed }));
   await page.goto(url('#s=' + childId + '&key=' + identity));
   await expect(page.locator('#messages article')).toHaveCount(messages.length, { timeout: 1500 });
+});
+
+test('the Open WebUI Action copies only on a button press and removes the link on close', async ({ page, context }) => {
+  const script = execFileSync('python3', ['-c', [
+    'import ast, pathlib',
+    'tree = ast.parse(pathlib.Path("../integrations/openwebui/veilshare_action.py").read_text())',
+    'print(next(ast.literal_eval(node.value) for node in tree.body if isinstance(node, ast.Assign)',
+    '    and any(isinstance(name, ast.Name) and name.id == "LINK_DIALOG" for name in node.targets)))',
+  ].join('\n')], { encoding: 'utf8' });
+  const link = url('#s=' + childId + '&key=' + identity);
+  await page.route(url('action-dialog-test'), (route) => route.fulfill({ body: '<title>Action fixture</title>', contentType: 'text/html' }));
+  await page.goto(url('action-dialog-test'));
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  await page.evaluate(() => navigator.clipboard.writeText('fixture clipboard'));
+  expect(await page.evaluate(({ link, script }) => new Function('link', script)(link), { link, script })).toBe(true);
+  const dialog = page.getByRole('dialog', { name: 'VeilShare link' });
+  await expect(dialog.getByRole('textbox')).toHaveValue(link);
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('fixture clipboard');
+  await dialog.getByRole('button', { name: 'Copy link' }).click();
+  await expect(dialog.getByRole('status')).toHaveText('Link copied.');
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(link);
+  await dialog.getByRole('button', { name: 'Close' }).click();
+  await expect(page.locator('#veilshare-link-dialog')).toHaveCount(0);
 });
