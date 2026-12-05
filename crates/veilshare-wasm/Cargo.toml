@@ -1,0 +1,14 @@
+[package]
+name = "veilshare-wasm"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+js-sys = "0.3.107"
+veilshare-core = { path = "../veilshare-core" }
+wasm-bindgen = "0.2.130"
+zeroize = "1.8"
